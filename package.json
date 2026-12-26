@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "opencode-multi-root",
+  "version": "0.1.0",
+  "description": "Add additional repository roots to an OpenCode session so the model can read, search, and modify files outside the primary working directory.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "multi-root",
+    "multi-repo"
+  ],
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "gui",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.7",
+    "@types/bun": "^1.4.3",
+    "effect": "4.1.0",
+    "typescript": "^5.9.3"
+  }
+}

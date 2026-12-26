@@ -1,0 +1,8 @@
+id = "multi-root"
+name = "Additional directories"
+version = "0.1.0"
+contract = "1.22"
+description = "Add other directories or repositories to the current session from the session header."
+entry = "init.js"
+license = "MIT"
+capabilities = ["server-write"]
