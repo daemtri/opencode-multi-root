@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "opencode-multi-root",
-  "version": "0.1.0",
-  "description": "Add additional repository roots to an OpenCode session so the model can read, search, and modify files outside the primary working directory.",
+  "version": "0.2.0",
+  "description": "Manage project directories with notes in a side panel; sessions automatically receive the directories of the project they belong to.",
   "type": "module",
   "license": "MIT",
   "keywords": [
