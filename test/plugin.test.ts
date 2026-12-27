@@ -2,15 +2,19 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import plugin from "../index.ts"
-import { METADATA_KEY } from "../src/directories.ts"
-
-type Effect = "allow" | "deny" | "ask"
+import plugin, { multiRootRpc } from "../index.ts"
+import { directoryRules, type PermissionRule } from "../src/directories.ts"
+import {
+  APPLIED_METADATA_KEY,
+  PROJECTS_STORAGE_KEY,
+  PROJECTS_STORAGE_VERSION,
+  type Project,
+} from "../src/projects.ts"
 
 interface Rule {
   readonly action: string
   readonly resource: string
-  readonly effect: Effect
+  readonly effect: "allow" | "deny" | "ask"
 }
 
 interface SessionState {
@@ -24,7 +28,7 @@ interface HarnessOptions {
   primary: string
   metadata?: Record<string, any>
   permissions?: Rule[]
-  onAssert?: (input: any) => Promise<void> | void
+  projects?: readonly Project[]
 }
 
 interface RpcRegistration {
@@ -37,10 +41,65 @@ type RpcResult =
   | { readonly ok: false; readonly error: { readonly type: string; readonly message: string; readonly data: unknown } }
 
 const RPC_ID = "opencode.multi-root"
-const RPC_ERROR_NAMES = ["failed", "invalid_path", "not_found", "primary_directory", "session_not_found"]
+const RPC_METHODS = ["addDirectory", "createProject", "deleteProject", "removeDirectory", "renameProject", "state"]
+const RPC_ERROR_NAMES = [
+  "directory_in_use",
+  "duplicate_name",
+  "failed",
+  "invalid_name",
+  "invalid_path",
+  "not_found",
+  "project_not_found",
+  "session_not_found",
+]
 
+const WEB_DIR = "D:/work/web"
+const API_DIR = "D:/work/api"
+const UI_DIR = "D:/work/web/packages/ui"
+const OTHER_DIR = "D:/work/other"
+const LEGACY_KEY = "opencode.multiRoot.directories"
 const bashRule: Rule = { action: "bash", resource: "*", effect: "deny" }
 const customRule: Rule = { action: "external_directory", resource: "D:/custom/*", effect: "deny" }
+
+let root: string
+let primary: string
+let repo: string
+let other: string
+let work: string
+let app: string
+let outside: string
+let alias: string | undefined
+
+beforeAll(async () => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "multi-root-plugin-")))
+  primary = path.join(root, "primary")
+  repo = path.join(root, "repo")
+  other = path.join(root, "other")
+  work = path.join(root, "work")
+  app = path.join(work, "app")
+  outside = path.join(root, "outside")
+  await fs.mkdir(primary, { recursive: true })
+  await fs.mkdir(repo, { recursive: true })
+  await fs.mkdir(other, { recursive: true })
+  await fs.mkdir(app, { recursive: true })
+  await fs.mkdir(outside, { recursive: true })
+  await fs.writeFile(path.join(primary, "not-a-dir.txt"), "file")
+  const link = path.join(root, "repo-link")
+  try {
+    await fs.symlink(repo, link, process.platform === "win32" ? "junction" : "dir")
+    alias = link
+  } catch {
+    alias = undefined
+  }
+})
+
+afterAll(async () => {
+  await fs.rm(root, { recursive: true, force: true })
+})
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 function expectRpcError(result: RpcResult, type: string, message?: string | RegExp) {
   expect(result.ok).toBe(false)
@@ -51,18 +110,22 @@ function expectRpcError(result: RpcResult, type: string, message?: string | RegE
   else if (message) expect(result.error.message).toMatch(message)
 }
 
-function stripLongPrefix(value: string): string {
-  if (process.platform !== "win32") return value
-  if (value.startsWith("\\\\?\\UNC\\")) return `\\\\${value.slice(8)}`
-  if (value.startsWith("\\\\?\\")) return value.slice(4)
-  return value
-}
-
-async function realPath(value: string): Promise<string> {
-  return stripLongPrefix(await fs.realpath(value))
+function project(id: string, name: string, directories: Project["directories"]): Project {
+  return { id, name, directories }
 }
 
 async function createHarness(options: HarnessOptions) {
+  const storageData = new Map<string, any>()
+  if (options.projects !== undefined) {
+    storageData.set(PROJECTS_STORAGE_KEY, {
+      version: PROJECTS_STORAGE_VERSION,
+      projects: structuredClone(options.projects),
+    })
+  }
+  let storageGetError: Error | null = null
+  let storageSetError: Error | null = null
+  let sessionGetError: Error | null = null
+
   const state: SessionState = {
     id: "ses_test",
     location: { directory: options.primary },
@@ -74,17 +137,49 @@ async function createHarness(options: HarnessOptions) {
   const rpcs = new Map<string, RpcRegistration>()
   const updates: any[] = []
   const asserts: any[] = []
-  let onAssert = options.onAssert ?? (async () => {})
+  let toolTransforms = 0
+
+  const storage = {
+    async get(key: string) {
+      await delay(2)
+      if (storageGetError) throw storageGetError
+      const value = storageData.get(key)
+      return value === undefined ? undefined : structuredClone(value)
+    },
+    async set(key: string, value: any) {
+      await delay(2)
+      if (storageSetError) throw storageSetError
+      storageData.set(key, structuredClone(value))
+    },
+    async remove(key: string) {
+      await delay(2)
+      if (storageSetError) throw storageSetError
+      storageData.delete(key)
+    },
+    async scan(scanOptions: { prefix: string; after?: string; limit?: number }) {
+      await delay(2)
+      if (storageGetError) throw storageGetError
+      const entries = [...storageData.entries()]
+        .filter(([key]) => key.startsWith(scanOptions.prefix))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => ({ key, value: structuredClone(value) }))
+      const filtered = scanOptions.after ? entries.filter((entry) => entry.key > scanOptions.after!) : entries
+      const limit = scanOptions.limit ?? 100
+      const page = filtered.slice(0, limit)
+      return { entries: page, ...(filtered.length > limit ? { next: page[page.length - 1]!.key } : {}) }
+    },
+  }
 
   const ctx = {
     session: {
       get: async ({ sessionID }: { sessionID: string }) => {
+        await delay(2)
+        if (sessionGetError) throw sessionGetError
         if (sessionID !== state.id) throw new Error(`Session not found: ${sessionID}`)
-        await new Promise((resolve) => setTimeout(resolve, 2))
         return structuredClone(state)
       },
       update: async (input: any) => {
-        await new Promise((resolve) => setTimeout(resolve, 2))
+        await delay(2)
         updates.push(structuredClone(input))
         if (input.metadata !== undefined) state.metadata = structuredClone(input.metadata)
         if (input.permissions !== undefined) state.permissions = structuredClone(input.permissions)
@@ -96,6 +191,7 @@ async function createHarness(options: HarnessOptions) {
     },
     tool: {
       transform: async (callback: (editor: any) => void) => {
+        toolTransforms += 1
         callback({
           add: (tool: any) => tools.set(tool.name, tool),
           update: () => {},
@@ -107,7 +203,6 @@ async function createHarness(options: HarnessOptions) {
     permission: {
       assert: async (input: any) => {
         asserts.push(structuredClone(input))
-        await onAssert(input)
       },
     },
     rpc: {
@@ -116,13 +211,13 @@ async function createHarness(options: HarnessOptions) {
         return { dispose: async () => {}, events: { emit: async () => {} } }
       },
     },
+    storage,
     location: { directory: state.location.directory },
     options: {},
   }
 
   await (plugin as any).setup(ctx)
 
-  let callCounter = 0
   return {
     state,
     hooks,
@@ -130,8 +225,37 @@ async function createHarness(options: HarnessOptions) {
     rpcs,
     updates,
     asserts,
-    setAssert(fn: (input: any) => Promise<void> | void) {
-      onAssert = fn
+    storageData,
+    get toolTransforms() {
+      return toolTransforms
+    },
+    setProjects(projects: readonly Project[]) {
+      storageData.set(PROJECTS_STORAGE_KEY, {
+        version: PROJECTS_STORAGE_VERSION,
+        projects: structuredClone(projects),
+      })
+    },
+    setRawProjects(raw: unknown) {
+      storageData.set(PROJECTS_STORAGE_KEY, raw === undefined ? undefined : structuredClone(raw))
+    },
+    storageValue() {
+      const value = storageData.get(PROJECTS_STORAGE_KEY)
+      return value === undefined ? undefined : structuredClone(value)
+    },
+    setSessionDirectory(directory: string) {
+      state.location.directory = directory
+    },
+    setSessionPermissions(permissions: Rule[] | undefined) {
+      state.permissions = permissions === undefined ? undefined : structuredClone(permissions)
+    },
+    setStorageGetError(error: Error | null) {
+      storageGetError = error
+    },
+    setStorageSetError(error: Error | null) {
+      storageSetError = error
+    },
+    setSessionGetError(error: Error | null) {
+      sessionGetError = error
     },
     async callRpc(method: string, input: any): Promise<RpcResult> {
       const registration = rpcs.get(RPC_ID)
@@ -159,17 +283,6 @@ async function createHarness(options: HarnessOptions) {
       }
       return { ok: true, value: returned }
     },
-    async callTool(name: string, input: any) {
-      const tool = tools.get(name)
-      if (!tool) throw new Error(`Unknown tool: ${name}`)
-      callCounter += 1
-      return tool.execute(input, {
-        sessionID: state.id,
-        agent: "build",
-        messageID: "msg_test",
-        id: `call_${callCounter}`,
-      })
-    },
     async runHook(name: string) {
       const event = { sessionID: state.id, system: [] as Array<{ type: "text"; text: string }> }
       for (const callback of hooks.get(name) ?? []) await callback(event)
@@ -178,750 +291,485 @@ async function createHarness(options: HarnessOptions) {
   }
 }
 
-let root: string
-let primary: string
-let repoB: string
-let repoC: string
-let file: string
-let alias: string | undefined
-
-beforeAll(async () => {
-  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "multi-root-plugin-")))
-  primary = path.join(root, "primary")
-  repoB = path.join(root, "repo-b")
-  repoC = path.join(root, "repo-c")
-  file = path.join(root, "plain.txt")
-  await fs.mkdir(primary)
-  await fs.mkdir(repoB)
-  await fs.mkdir(repoC)
-  await fs.writeFile(path.join(repoB, "index.ts"), "export {}\n")
-  await fs.writeFile(file, "hello")
-  const link = path.join(root, "repo-alias")
-  try {
-    await fs.symlink(repoB, link, process.platform === "win32" ? "junction" : "dir")
-    alias = link
-  } catch {
-    alias = undefined
-  }
-})
-
-afterAll(async () => {
-  await fs.rm(root, { recursive: true, force: true })
-})
-
 describe("plugin registration", () => {
-  test("registers context hooks and directory tools", async () => {
-    const harness = await createHarness({ primary })
-    expect(plugin.id).toBe("opencode.multi-root")
-    expect([...harness.hooks.keys()].sort()).toEqual(["compaction", "context", "generate"])
-    expect([...harness.tools.keys()].sort()).toEqual(["add_directory", "remove_directory"])
-    const add = harness.tools.get("add_directory")
-    expect(add.options).toEqual({ codemode: false, permission: "add_directory" })
-    expect(add.description).toContain("explicitly asks")
-    const remove = harness.tools.get("remove_directory")
-    expect(remove.description).toContain("primary working directory cannot be removed")
-  })
-})
-
-describe("add_directory", () => {
-  test("adds a relative directory with grant rules, description, and preserved state", async () => {
-    const harness = await createHarness({
-      primary,
-      metadata: { "other.plugin": { keep: true } },
-      permissions: [bashRule, customRule],
-    })
-
-    const result = await harness.callTool("add_directory", { path: "../repo-b", description: "  Backend   service " })
-
-    const expectedPath = path.resolve(primary, "../repo-b")
-    const expectedReal = await realPath(repoB)
-    expect(result.metadata).toEqual({ path: expectedPath, added: true, directories: [expectedPath] })
-    expect(result.content).toContain(`Added additional directory ${expectedPath}`)
-    expect(result.content).toContain("workdir")
-
-    // Other metadata and unrelated permission rules are preserved.
-    expect(harness.state.metadata?.["other.plugin"]).toEqual({ keep: true })
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual([
-      expectedPath === expectedReal
-        ? { path: expectedPath, description: "Backend service" }
-        : { path: expectedPath, realPath: expectedReal, description: "Backend service" },
-    ])
-
-    // Our grant rules are prepended, unrelated rules keep their order and precedence.
-    const rules = harness.state.permissions ?? []
-    expect(rules.slice(-2)).toEqual([bashRule, customRule])
-    expect(rules).toContainEqual({
-      action: "external_directory",
-      resource: path.join(expectedPath, "*"),
-      effect: "allow",
-    })
-    if (expectedReal.toLowerCase() !== expectedPath.toLowerCase()) {
-      expect(rules).toContainEqual({
-        action: "external_directory",
-        resource: path.join(expectedReal, "*"),
-        effect: "allow",
-      })
+  test("registers hooks and the project RPCs without any tools", async () => {
+    const h = await createHarness({ primary })
+    expect(h.toolTransforms).toBe(0)
+    expect(h.tools.size).toBe(0)
+    expect(multiRootRpc.id).toBe(RPC_ID)
+    const registration = h.rpcs.get(RPC_ID)
+    expect(registration).toBeDefined()
+    const methods = registration!.definition.methods
+    expect(Object.keys(methods).sort()).toEqual(RPC_METHODS)
+    for (const name of RPC_METHODS) {
+      expect(Object.keys(methods[name].errors).sort()).toEqual(RPC_ERROR_NAMES)
     }
-
-    // The permission prompt names the directory and offers to remember it.
-    expect(harness.asserts).toHaveLength(1)
-    expect(harness.asserts[0]).toMatchObject({
-      sessionID: "ses_test",
-      action: "add_directory",
-      resources: [expectedPath],
-      save: [expectedPath],
-      metadata: { path: expectedPath, description: "Backend service" },
-      source: { type: "tool", messageID: "msg_test" },
-    })
-    expect(harness.updates).toHaveLength(1)
-  })
-
-  test("is idempotent for an existing directory and updates a changed description", async () => {
-    const harness = await createHarness({ primary })
-    const target = path.resolve(primary, "../repo-c")
-
-    await harness.callTool("add_directory", { path: "../repo-c" })
-    expect(harness.asserts).toHaveLength(1)
-
-    const again = await harness.callTool("add_directory", { path: target })
-    expect(again.content).toContain("already an additional directory")
-    expect(again.metadata).toMatchObject({ path: target, added: false })
-    expect(harness.asserts).toHaveLength(1)
-    expect(harness.updates).toHaveLength(1)
-
-    const updated = await harness.callTool("add_directory", { path: target, description: "Tools" })
-    expect(updated.content).toContain(`Updated the description for additional directory ${target}`)
-    expect(harness.asserts).toHaveLength(2)
-    expect(harness.asserts[1]).toMatchObject({
-      action: "add_directory",
-      resources: [target],
-      metadata: { path: target, description: "Tools" },
-    })
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual([{ path: target, description: "Tools" }])
-    expect(harness.state.metadata?.[METADATA_KEY]).toHaveLength(1)
-
-    const cleared = await harness.callTool("add_directory", { path: target, description: "   " })
-    expect(cleared.content).toContain("Updated the description")
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual([{ path: target }])
-  })
-
-  test("rejects the primary directory and paths that resolve to it", async () => {
-    const harness = await createHarness({ primary })
-    const result = await harness.callTool("add_directory", { path: "." })
-    expect(result.content).toContain("primary working directory")
-    expect(result.metadata).toEqual({ path: primary, added: false })
-    expect(harness.asserts).toHaveLength(0)
-    expect(harness.updates).toHaveLength(0)
-    expect(harness.state.metadata).toBeUndefined()
-
-    const direct = await harness.callTool("add_directory", { path: primary })
-    expect(direct.content).toContain("primary working directory")
-    expect(harness.updates).toHaveLength(0)
-  })
-
-  test("rejects missing paths, files and wildcards before asking for permission", async () => {
-    const harness = await createHarness({ primary })
-    await expect(harness.callTool("add_directory", { path: "../missing" })).rejects.toThrow("Directory not found")
-    await expect(harness.callTool("add_directory", { path: "../plain.txt" })).rejects.toThrow("Not a directory")
-    await expect(harness.callTool("add_directory", { path: "../repo-*" })).rejects.toThrow("wildcard")
-    expect(harness.asserts).toHaveLength(0)
-    expect(harness.updates).toHaveLength(0)
-    expect(harness.state.metadata).toBeUndefined()
-  })
-
-  test("does not change session state when permission is denied", async () => {
-    const harness = await createHarness({
-      primary,
-      permissions: [],
-      onAssert: () => {
-        throw new Error("Permission denied: add_directory")
-      },
-    })
-    await expect(harness.callTool("add_directory", { path: "../repo-b" })).rejects.toThrow("Permission denied")
-    expect(harness.asserts).toHaveLength(1)
-    expect(harness.updates).toHaveLength(0)
-    expect(harness.state.metadata).toBeUndefined()
-    expect(harness.state.permissions).toEqual([])
-  })
-
-  test("serializes concurrent additions without losing either directory", async () => {
-    const harness = await createHarness({ primary })
-    const [first, second] = await Promise.all([
-      harness.callTool("add_directory", { path: "../repo-b" }),
-      harness.callTool("add_directory", { path: "../repo-c" }),
-    ])
-    expect(first.metadata.added).toBe(true)
-    expect(second.metadata.added).toBe(true)
-    expect(harness.updates).toHaveLength(2)
-    const stored = harness.state.metadata?.[METADATA_KEY] as Array<{ path: string }>
-    expect(stored.map((entry) => entry.path).sort()).toEqual(
-      [path.resolve(primary, "../repo-b"), path.resolve(primary, "../repo-c")].sort(),
-    )
-    const allowRules = (harness.state.permissions ?? []).filter(
-      (rule) => rule.action === "external_directory" && rule.effect === "allow",
-    )
-    expect(allowRules.length).toBeGreaterThanOrEqual(2)
-  })
-
-  test("handles symlinked directories under both spellings", async () => {
-    if (!alias) return
-    const harness = await createHarness({ primary })
-    const result = await harness.callTool("add_directory", { path: alias })
-    expect(result.metadata).toMatchObject({ path: alias, added: true })
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual(
-      path.resolve(alias) === (await realPath(alias))
-        ? [{ path: alias }]
-        : [{ path: alias, realPath: await realPath(alias) }],
-    )
-    const rules = harness.state.permissions ?? []
-    expect(rules).toContainEqual({ action: "external_directory", resource: path.join(alias, "*"), effect: "allow" })
-    expect(rules).toContainEqual({
-      action: "external_directory",
-      resource: path.join(await realPath(alias), "*"),
-      effect: "allow",
-    })
-
-    // Adding the real target or the symlink again is recognized as the same root.
-    const viaReal = await harness.callTool("add_directory", { path: repoB })
-    expect(viaReal.content).toContain("already an additional directory")
-    const viaAlias = await harness.callTool("add_directory", { path: alias })
-    expect(viaAlias.content).toContain("already an additional directory")
-    expect(harness.asserts).toHaveLength(1)
-    expect(harness.updates).toHaveLength(1)
-
-    // Removing by the real path removes the stored alias entry and its rules.
-    const removed = await harness.callTool("remove_directory", { path: repoB })
-    expect(removed.content).toContain(`Removed additional directory ${alias}`)
-    expect(harness.state.metadata?.[METADATA_KEY]).toBeUndefined()
-    expect(harness.state.permissions).toEqual([])
-  })
-})
-
-describe("remove_directory", () => {
-  test("removes one directory and its rules while preserving the rest", async () => {
-    const harness = await createHarness({
-      primary,
-      metadata: { other: "keep" },
-      permissions: [bashRule],
-    })
-    await harness.callTool("add_directory", { path: repoB })
-    await harness.callTool("add_directory", { path: repoC })
-    const assertsBeforeRemove = harness.asserts.length
-
-    const removed = await harness.callTool("remove_directory", { path: repoB })
-    expect(harness.asserts).toHaveLength(assertsBeforeRemove + 1)
-    expect(harness.asserts.at(-1)).toMatchObject({
-      sessionID: "ses_test",
-      action: "remove_directory",
-      resources: [repoB],
-      save: [repoB],
-      metadata: { path: repoB },
-      source: { type: "tool", messageID: "msg_test" },
-    })
-    const realB = await realPath(repoB)
-    expect(removed.content).toBe(`Removed additional directory ${repoB} from this session.`)
-    expect(removed.metadata).toEqual({ path: repoB, directories: [repoC] })
-    expect(harness.state.metadata).toEqual({ other: "keep", [METADATA_KEY]: [{ path: repoC }] })
-
-    const rules = harness.state.permissions ?? []
-    expect(rules).not.toContainEqual({
-      action: "external_directory",
-      resource: path.join(repoB, "*"),
-      effect: "allow",
-    })
-    if (realB.toLowerCase() !== repoB.toLowerCase()) {
-      expect(rules).not.toContainEqual({
-        action: "external_directory",
-        resource: path.join(realB, "*"),
-        effect: "allow",
-      })
+    for (const name of ["context", "compaction", "generate"]) {
+      expect(h.hooks.get(name)?.length ?? 0).toBeGreaterThan(0)
     }
-    expect(rules).toContainEqual({ action: "external_directory", resource: path.join(repoC, "*"), effect: "allow" })
-    expect(rules.at(-1)).toEqual(bashRule)
-  })
-
-  test("removing the last directory drops the metadata key and leaves unrelated state", async () => {
-    const harness = await createHarness({ primary, metadata: { other: "keep" } })
-    await harness.callTool("add_directory", { path: repoB })
-    const removed = await harness.callTool("remove_directory", { path: "../repo-b" })
-    expect(removed.content).toContain(`Removed additional directory ${repoB}`)
-    expect(harness.state.metadata).toEqual({ other: "keep" })
-    expect(harness.state.permissions).toEqual([])
-  })
-
-  test("removes a directory that no longer exists on disk", async () => {
-    const harness = await createHarness({ primary })
-    await harness.callTool("add_directory", { path: "../repo-b" })
-    await fs.rm(repoB, { recursive: true, force: true })
-    try {
-      const removed = await harness.callTool("remove_directory", { path: repoB })
-      expect(removed.content).toContain(`Removed additional directory ${repoB}`)
-      expect(harness.state.metadata?.[METADATA_KEY]).toBeUndefined()
-    } finally {
-      await fs.mkdir(repoB)
-    }
-  })
-
-  test("does not change session state when removal is denied", async () => {
-    const harness = await createHarness({ primary })
-    await harness.callTool("add_directory", { path: repoB })
-    const updatesBefore = harness.updates.length
-    harness.setAssert(() => {
-      throw new Error("Permission denied: remove_directory")
-    })
-    await expect(harness.callTool("remove_directory", { path: repoB })).rejects.toThrow("Permission denied")
-    expect(harness.updates).toHaveLength(updatesBefore)
-    expect(harness.state.metadata?.[METADATA_KEY]).toHaveLength(1)
-    expect(harness.state.permissions?.some((rule) => rule.effect === "allow")).toBe(true)
-  })
-
-  test("rejects unknown paths and sessions without added directories", async () => {
-    const empty = await createHarness({ primary })
-    await expect(empty.callTool("remove_directory", { path: repoB })).rejects.toThrow("no additional directories")
-
-    const harness = await createHarness({ primary })
-    await harness.callTool("add_directory", { path: repoB })
-    await expect(harness.callTool("remove_directory", { path: repoC })).rejects.toThrow("Additional directory not found")
-    await expect(harness.callTool("remove_directory", { path: "../repo-*" })).rejects.toThrow("wildcard")
-    expect(harness.state.metadata?.[METADATA_KEY]).toHaveLength(1)
   })
 })
 
 describe("context hooks", () => {
-  test("inject the additional directory block into system prompts", async () => {
-    const harness = await createHarness({ primary })
-    await harness.callTool("add_directory", { path: "../repo-b", description: "Backend" })
-    const updatesAfterAdd = harness.updates.length
+  const projects = [
+    project("p1", "Shop", [
+      { path: WEB_DIR, description: "前端" },
+      { path: API_DIR, description: "后端" },
+    ]),
+  ]
 
-    for (const hook of ["context", "compaction", "generate"]) {
-      const event = await harness.runHook(hook)
-      expect(event.system).toHaveLength(1)
-      const text = event.system[0]!.text
-      expect(event.system[0]!.type).toBe("text")
-      expect(text).toContain("<additional_directories>")
-      expect(text).toContain(`- ${repoB} - Backend`)
-      expect(text).toContain(`primary working directory is ${primary}`)
-      expect(text).toContain("absolute paths")
-      expect(text).toContain("workdir")
-    }
-    // Existing permission rules already cover the directory, so hooks do not rewrite the session.
-    expect(harness.updates).toHaveLength(updatesAfterAdd)
-  })
-
-  test("inject nothing for sessions without additional directories", async () => {
-    const harness = await createHarness({ primary, metadata: { other: true }, permissions: [bashRule] })
-    for (const hook of ["context", "compaction", "generate"]) {
-      const event = await harness.runHook(hook)
-      expect(event.system).toEqual([])
-    }
-    expect(harness.updates).toHaveLength(0)
-  })
-
-  test("self-heal missing permission rules for inherited or legacy metadata", async () => {
-    const harness = await createHarness({
-      primary,
-      metadata: { [METADATA_KEY]: [repoB], other: "keep" },
+  test("injects the project directories with notes and permissions on all three hooks", async () => {
+    const h = await createHarness({
+      primary: WEB_DIR,
+      projects,
+      metadata: { other: true, [LEGACY_KEY]: [{ path: "D:/legacy", description: "Old" }] },
       permissions: [bashRule],
     })
 
-    const event = await harness.runHook("context")
-    expect(event.system).toHaveLength(1)
-    expect(event.system[0]!.text).toContain(`- ${repoB}`)
-    expect(harness.state.metadata).toEqual({ [METADATA_KEY]: [repoB], other: "keep" })
-    expect(harness.updates).toHaveLength(1)
-    expect(harness.updates[0]).toEqual({
-      sessionID: "ses_test",
-      permissions: [
-        { action: "external_directory", resource: path.join(repoB, "*"), effect: "allow" },
-        bashRule,
-      ],
-    })
+    for (const hookName of ["context", "compaction", "generate"]) {
+      const event = await h.runHook(hookName)
+      expect(event.system).toHaveLength(1)
+      const text = event.system[0]!.text
+      expect(text).toContain("<additional_directories>")
+      expect(text).toContain('project "Shop"')
+      expect(text).toContain(`- ${API_DIR} - 后端`)
+      expect(text).not.toContain(`- ${WEB_DIR}`)
+      expect(text).toContain("absolute paths")
+      expect(text).toContain("glob and grep")
+      expect(text).toContain("workdir")
+      expect(text).toContain("</additional_directories>")
+    }
 
-    await harness.runHook("context")
-    await harness.runHook("compaction")
-    expect(harness.updates).toHaveLength(1)
+    expect(h.updates).toHaveLength(1)
+    const update = h.updates[0]
+    expect(update.permissions).toEqual([...directoryRules({ path: API_DIR }), bashRule])
+    expect(h.state.metadata?.[APPLIED_METADATA_KEY]).toEqual([{ path: API_DIR, description: "后端" }])
+    expect(h.state.metadata?.other).toBe(true)
+    expect(h.state.metadata?.[LEGACY_KEY]).toEqual([{ path: "D:/legacy", description: "Old" }])
   })
 
-  test("ignores malformed metadata and tolerate lookup failures", async () => {
-    const malformed = await createHarness({ primary, metadata: { [METADATA_KEY]: [{ path: "*" }, 42] } })
-    const event = await malformed.runHook("context")
-    expect(event.system).toEqual([])
-    expect(malformed.updates).toHaveLength(0)
+  test("does not update the session again on repeated hooks", async () => {
+    const h = await createHarness({ primary: WEB_DIR, projects, permissions: [bashRule] })
+    await h.runHook("context")
+    expect(h.updates).toHaveLength(1)
+    await h.runHook("compaction")
+    await h.runHook("generate")
+    expect(h.updates).toHaveLength(1)
+  })
 
-    const missing = await createHarness({ primary })
-    const failingCtx: any = {
-      session: {
-        get: async () => {
-          throw new Error("not found")
-        },
-        update: async () => {},
-        hook: async () => ({ dispose: async () => {} }),
-      },
-      tool: { transform: async () => ({ dispose: async () => {} }) },
-      permission: { assert: async () => {} },
-      rpc: {
-        register: async () => ({ dispose: async () => {}, events: { emit: async () => {} } }),
-      },
-      location: { directory: primary },
-      options: {},
-    }
-    const callbacks: Array<(event: any) => Promise<void>> = []
-    failingCtx.session.hook = async (_name: string, callback: (event: any) => Promise<void>) => {
-      callbacks.push(callback)
-      return { dispose: async () => {} }
-    }
-    await (plugin as any).setup(failingCtx)
-    const failedEvent = { sessionID: "ses_missing", system: [] as any[] }
-    for (const callback of callbacks) await callback(failedEvent)
-    expect(failedEvent.system).toEqual([])
+  test("keeps the parent project directory when the session lives in a subdirectory", async () => {
+    const h = await createHarness({ primary: UI_DIR, projects })
+    const event = await h.runHook("context")
+    expect(event.system).toHaveLength(1)
+    const text = event.system[0]!.text
+    expect(text).toContain(`- ${WEB_DIR} - 前端`)
+    expect(text).toContain(`- ${API_DIR} - 后端`)
+    expect(h.state.metadata?.[APPLIED_METADATA_KEY]).toEqual([
+      { path: WEB_DIR, description: "前端" },
+      { path: API_DIR, description: "后端" },
+    ])
+    expect(h.state.permissions).toEqual([
+      ...directoryRules({ path: WEB_DIR }),
+      ...directoryRules({ path: API_DIR }),
+    ])
+  })
+
+  test("injects nothing when the session matches no project", async () => {
+    const h = await createHarness({ primary: OTHER_DIR, projects })
+    const event = await h.runHook("context")
+    expect(event.system).toEqual([])
+    expect(h.updates).toHaveLength(0)
+  })
+
+  test("removes previously applied permissions and metadata when the session no longer matches", async () => {
+    const h = await createHarness({
+      primary: OTHER_DIR,
+      projects,
+      metadata: { keep: 1, [APPLIED_METADATA_KEY]: [{ path: API_DIR, description: "后端" }] },
+      permissions: [...directoryRules({ path: API_DIR }), bashRule, customRule],
+    })
+    const event = await h.runHook("context")
+    expect(event.system).toEqual([])
+    expect(h.state.permissions).toEqual([bashRule, customRule])
+    expect(h.state.metadata?.keep).toBe(1)
+    expect(h.state.metadata && Object.hasOwn(h.state.metadata, APPLIED_METADATA_KEY)).toBe(false)
+    expect(h.updates).toHaveLength(1)
+  })
+
+  test("revokes permissions when a project directory is removed or the project is deleted", async () => {
+    const h = await createHarness({ primary: WEB_DIR, projects, permissions: [bashRule] })
+    await h.runHook("context")
+    expect(h.state.permissions).toEqual([...directoryRules({ path: API_DIR }), bashRule])
+
+    h.setProjects([project("p1", "Shop", [{ path: WEB_DIR, description: "前端" }])])
+    let event = await h.runHook("context")
+    expect(event.system).toEqual([])
+    expect(h.state.permissions).toEqual([bashRule])
+    expect(h.state.metadata && Object.hasOwn(h.state.metadata, APPLIED_METADATA_KEY)).toBe(false)
+
+    h.setProjects(projects)
+    event = await h.runHook("context")
+    expect(event.system).toHaveLength(1)
+    expect(h.state.permissions).toEqual([...directoryRules({ path: API_DIR }), bashRule])
+
+    h.setProjects([])
+    event = await h.runHook("context")
+    expect(event.system).toEqual([])
+    expect(h.state.permissions).toEqual([bashRule])
+    expect(h.state.metadata && Object.hasOwn(h.state.metadata, APPLIED_METADATA_KEY)).toBe(false)
+  })
+
+  test("refreshes injected notes without rewriting metadata and repairs missing permissions", async () => {
+    const h = await createHarness({ primary: WEB_DIR, projects, permissions: [bashRule] })
+    await h.runHook("context")
+    expect(h.updates).toHaveLength(1)
+
+    h.setProjects([
+      project("p1", "Shop", [
+        { path: WEB_DIR, description: "前端" },
+        { path: API_DIR, description: "新备注" },
+      ]),
+    ])
+    let event = await h.runHook("context")
+    expect(event.system[0]!.text).toContain("新备注")
+    expect(h.updates).toHaveLength(1)
+
+    h.setSessionPermissions([bashRule])
+    event = await h.runHook("context")
+    expect(event.system).toHaveLength(1)
+    expect(h.updates).toHaveLength(2)
+    expect(h.updates[1]).toEqual({
+      sessionID: h.state.id,
+      permissions: [...directoryRules({ path: API_DIR }), bashRule],
+    })
+    expect(h.state.metadata?.[APPLIED_METADATA_KEY]).toEqual([{ path: API_DIR, description: "后端" }])
+  })
+
+  test("skips silently when the session cannot be loaded", async () => {
+    const h = await createHarness({ primary: WEB_DIR, projects })
+    h.setSessionGetError(new Error("session unavailable"))
+    const event = await h.runHook("context")
+    expect(event.system).toEqual([])
+    expect(h.updates).toHaveLength(0)
+  })
+
+  test("treats malformed stored projects as empty without throwing", async () => {
+    const h = await createHarness({ primary: WEB_DIR })
+    h.setRawProjects("broken")
+    let event = await h.runHook("context")
+    expect(event.system).toEqual([])
+
+    h.setRawProjects({ version: 1, projects: [{ id: "bad", name: "", directories: [] }, null, 42] })
+    event = await h.runHook("context")
+    expect(event.system).toEqual([])
   })
 })
 
-describe("RPC", () => {
-  test("registers list, add and remove methods with declared errors", async () => {
-    const harness = await createHarness({ primary })
-    expect([...harness.rpcs.keys()]).toEqual([RPC_ID])
-    const registration = harness.rpcs.get(RPC_ID)!
-    expect(registration.definition.id).toBe(RPC_ID)
-    expect(Object.keys(registration.definition.methods).sort()).toEqual(["add", "list", "remove"])
-    expect(Object.keys(registration.definition.events)).toEqual([])
-    expect(Object.keys(registration.handlers).sort()).toEqual(["add", "list", "remove"])
-    for (const method of ["list", "add", "remove"]) {
-      const definition = registration.definition.methods[method]
-      expect(definition.input).toBeDefined()
-      expect(definition.output).toBeDefined()
-      expect(Object.keys(definition.errors).sort()).toEqual(RPC_ERROR_NAMES)
-    }
-    expect(Object.keys(registration.definition.methods.list.errors).sort()).toEqual(
-      Object.keys(registration.definition.methods.add.errors).sort(),
+describe("RPC: state and project lifecycle", () => {
+  test("state returns an empty list and null project id for empty storage", async () => {
+    const h = await createHarness({ primary })
+    expect(await h.callRpc("state", { sessionID: "ses_test" })).toEqual({
+      ok: true,
+      value: { projects: [], currentProjectID: null },
+    })
+    expectRpcError(await h.callRpc("state", { sessionID: "missing" }), "session_not_found")
+  })
+
+  test("createProject normalizes names, rejects empty and duplicate names", async () => {
+    const h = await createHarness({ primary })
+    const created = await h.callRpc("createProject", { sessionID: "ses_test", name: "  My   Project  " })
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+    expect(created.value.project).toEqual({ id: expect.any(String), name: "My Project", directories: [] })
+    expect(created.value.projects).toEqual([created.value.project])
+    expect(created.value.currentProjectID).toBeNull()
+    expect(h.storageValue()).toEqual({
+      version: PROJECTS_STORAGE_VERSION,
+      projects: [created.value.project],
+    })
+
+    expectRpcError(await h.callRpc("createProject", { sessionID: "ses_test", name: "   " }), "invalid_name")
+    expectRpcError(await h.callRpc("createProject", { sessionID: "ses_test", name: "" }), "invalid_name")
+    expectRpcError(await h.callRpc("createProject", { sessionID: "ses_test", name: "my project" }), "duplicate_name")
+    expectRpcError(await h.callRpc("createProject", { sessionID: "ses_test", name: "MY   PROJECT" }), "duplicate_name")
+  })
+
+  test("renameProject validates existence, duplicates and keeps own name allowed", async () => {
+    const h = await createHarness({ primary })
+    const a = await h.callRpc("createProject", { sessionID: "ses_test", name: "Alpha" })
+    const b = await h.callRpc("createProject", { sessionID: "ses_test", name: "Beta" })
+    if (!a.ok || !b.ok) throw new Error("setup failed")
+
+    const renamed = await h.callRpc("renameProject", {
+      sessionID: "ses_test",
+      projectID: a.value.project.id,
+      name: "  Renamed   Alpha ",
+    })
+    expect(renamed.ok).toBe(true)
+    if (!renamed.ok) return
+    expect(renamed.value.project.name).toBe("Renamed Alpha")
+    expect(renamed.value.projects.map((entry: Project) => entry.name)).toEqual(["Renamed Alpha", "Beta"])
+
+    expectRpcError(
+      await h.callRpc("renameProject", { sessionID: "ses_test", projectID: "missing", name: "X" }),
+      "project_not_found",
+    )
+    expectRpcError(
+      await h.callRpc("renameProject", { sessionID: "ses_test", projectID: b.value.project.id, name: "renamed alpha" }),
+      "duplicate_name",
+    )
+    expectRpcError(
+      await h.callRpc("renameProject", { sessionID: "ses_test", projectID: a.value.project.id, name: "  " }),
+      "invalid_name",
+    )
+    const sameName = await h.callRpc("renameProject", {
+      sessionID: "ses_test",
+      projectID: b.value.project.id,
+      name: "  Beta ",
+    })
+    expect(sameName.ok).toBe(true)
+  })
+
+  test("deleteProject removes the project and updates currentProjectID", async () => {
+    const h = await createHarness({ primary })
+    const created = await h.callRpc("createProject", { sessionID: "ses_test", name: "Here" })
+    if (!created.ok) throw new Error("setup failed")
+    const projectID = created.value.project.id
+    const added = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: primary })
+    expect(added.ok).toBe(true)
+    if (added.ok) expect(added.value.currentProjectID).toBe(projectID)
+
+    const deleted = await h.callRpc("deleteProject", { sessionID: "ses_test", projectID })
+    expect(deleted.ok).toBe(true)
+    if (!deleted.ok) return
+    expect(deleted.value.projects).toEqual([])
+    expect(deleted.value.currentProjectID).toBeNull()
+    expectRpcError(
+      await h.callRpc("deleteProject", { sessionID: "ses_test", projectID }),
+      "project_not_found",
     )
   })
+})
 
-  test("lists additional directories", async () => {
-    const harness = await createHarness({ primary, metadata: { other: "keep" } })
-    const empty = await harness.callRpc("list", { sessionID: harness.state.id })
-    expect(empty).toEqual({ ok: true, value: { directories: [] } })
-    expect(harness.updates).toHaveLength(0)
-    expect(harness.asserts).toHaveLength(0)
+describe("RPC: directories", () => {
+  test("addDirectory adds, preserves, updates and clears notes", async () => {
+    const h = await createHarness({ primary })
+    const created = await h.callRpc("createProject", { sessionID: "ses_test", name: "Shop" })
+    if (!created.ok) throw new Error("setup failed")
+    const projectID = created.value.project.id
 
-    const added = await harness.callRpc("add", {
-      sessionID: harness.state.id,
-      path: "../repo-b",
-      description: "Backend",
+    const first = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: repo })
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+    expect(first.value.added).toBe(true)
+    expect(first.value.updated).toBe(false)
+    expect(first.value.path).toBe(repo)
+    expect(first.value.project.directories).toEqual([{ path: repo }])
+    expect(first.value.currentProjectID).toBeNull()
+
+    const silent = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: repo })
+    expect(silent.ok).toBe(true)
+    if (!silent.ok) return
+    expect(silent.value.added).toBe(false)
+    expect(silent.value.updated).toBe(false)
+    expect(silent.value.project.directories).toEqual([{ path: repo }])
+
+    const described = await h.callRpc("addDirectory", {
+      sessionID: "ses_test",
+      projectID,
+      path: repo,
+      description: "  Backend   API ",
     })
-    expect(added.ok).toBe(true)
-    const real = await realPath(repoB)
-    const expectedEntry =
-      repoB === real ? { path: repoB, description: "Backend" } : { path: repoB, realPath: real, description: "Backend" }
-    expect(added).toEqual({
-      ok: true,
-      value: { path: repoB, added: true, updated: false, directories: [expectedEntry] },
-    })
+    expect(described.ok).toBe(true)
+    if (!described.ok) return
+    expect(described.value.updated).toBe(true)
+    expect(described.value.added).toBe(false)
+    expect(described.value.project.directories[0].description).toBe("Backend API")
 
-    const listed = await harness.callRpc("list", { sessionID: harness.state.id })
-    expect(listed).toEqual({ ok: true, value: { directories: [expectedEntry] } })
-    expect(harness.asserts).toHaveLength(0)
+    const preserved = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: repo })
+    expect(preserved.ok).toBe(true)
+    if (!preserved.ok) return
+    expect(preserved.value.updated).toBe(false)
+    expect(preserved.value.project.directories[0].description).toBe("Backend API")
+
+    const cleared = await h.callRpc("addDirectory", {
+      sessionID: "ses_test",
+      projectID,
+      path: repo,
+      description: "",
+    })
+    expect(cleared.ok).toBe(true)
+    if (!cleared.ok) return
+    expect(cleared.value.updated).toBe(true)
+    expect(cleared.value.project.directories[0].description).toBeUndefined()
   })
 
-  test("adds a directory without permission confirmation and syncs metadata and permissions", async () => {
-    const harness = await createHarness({
-      primary,
-      metadata: { "other.plugin": { keep: true } },
-      permissions: [bashRule, customRule],
-    })
+  test("addDirectory rejects directories owned by another project and invalid paths", async () => {
+    const h = await createHarness({ primary })
+    const first = await h.callRpc("createProject", { sessionID: "ses_test", name: "First" })
+    const second = await h.callRpc("createProject", { sessionID: "ses_test", name: "Second" })
+    if (!first.ok || !second.ok) throw new Error("setup failed")
+    const firstID = first.value.project.id
+    const secondID = second.value.project.id
+    expect((await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: firstID, path: repo })).ok).toBe(true)
 
-    const result = await harness.callRpc("add", {
-      sessionID: harness.state.id,
-      path: "../repo-b",
-      description: "  Backend   service ",
-    })
-
-    const real = await realPath(repoB)
-    const expectedEntry =
-      repoB === real
-        ? { path: repoB, description: "Backend service" }
-        : { path: repoB, realPath: real, description: "Backend service" }
-    expect(result).toEqual({
-      ok: true,
-      value: { path: repoB, added: true, updated: false, directories: [expectedEntry] },
-    })
-    expect(harness.asserts).toHaveLength(0)
-    expect(harness.updates).toHaveLength(1)
-    expect(harness.state.metadata?.["other.plugin"]).toEqual({ keep: true })
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual([expectedEntry])
-
-    const rules = harness.state.permissions ?? []
-    expect(rules.slice(-2)).toEqual([bashRule, customRule])
-    expect(rules).toContainEqual({
-      action: "external_directory",
-      resource: path.join(repoB, "*"),
-      effect: "allow",
-    })
-    if (real.toLowerCase() !== repoB.toLowerCase()) {
-      expect(rules).toContainEqual({
-        action: "external_directory",
-        resource: path.join(real, "*"),
-        effect: "allow",
-      })
+    expectRpcError(
+      await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: secondID, path: repo }),
+      "directory_in_use",
+    )
+    if (alias) {
+      expectRpcError(
+        await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: secondID, path: alias }),
+        "directory_in_use",
+      )
     }
-  })
 
-  test("updates an existing directory's description and is idempotent", async () => {
-    const harness = await createHarness({ primary })
-
-    const first = await harness.callRpc("add", { sessionID: harness.state.id, path: "../repo-c" })
-    expect(first).toEqual({
-      ok: true,
-      value: { path: repoC, added: true, updated: false, directories: [{ path: repoC }] },
-    })
-    expect(harness.updates).toHaveLength(1)
-
-    const again = await harness.callRpc("add", { sessionID: harness.state.id, path: repoC })
-    expect(again).toEqual({
-      ok: true,
-      value: { path: repoC, added: false, updated: false, directories: [{ path: repoC }] },
-    })
-    expect(harness.updates).toHaveLength(1)
-
-    const updated = await harness.callRpc("add", {
-      sessionID: harness.state.id,
-      path: repoC,
-      description: " Tools ",
-    })
-    expect(updated).toEqual({
-      ok: true,
-      value: { path: repoC, added: false, updated: true, directories: [{ path: repoC, description: "Tools" }] },
-    })
-    expect(harness.updates).toHaveLength(2)
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual([{ path: repoC, description: "Tools" }])
-
-    const cleared = await harness.callRpc("add", {
-      sessionID: harness.state.id,
-      path: repoC,
-      description: "   ",
-    })
-    expect(cleared).toEqual({
-      ok: true,
-      value: { path: repoC, added: false, updated: true, directories: [{ path: repoC }] },
-    })
-    expect(harness.state.metadata?.[METADATA_KEY]).toEqual([{ path: repoC }])
-    expect(harness.asserts).toHaveLength(0)
-  })
-
-  test("repairs missing permission rules when adding an existing directory", async () => {
-    const harness = await createHarness({
-      primary,
-      metadata: { [METADATA_KEY]: [repoB] },
-      permissions: [bashRule],
-    })
-
-    const result = await harness.callRpc("add", { sessionID: harness.state.id, path: repoB })
-    expect(result).toEqual({
-      ok: true,
-      value: { path: repoB, added: false, updated: false, directories: [{ path: repoB }] },
-    })
-    expect(harness.updates).toEqual([
-      {
+    expectRpcError(
+      await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: secondID, path: path.join(root, "missing") }),
+      "invalid_path",
+    )
+    expectRpcError(
+      await h.callRpc("addDirectory", {
         sessionID: "ses_test",
-        permissions: [{ action: "external_directory", resource: path.join(repoB, "*"), effect: "allow" }, bashRule],
-      },
-    ])
-    expect(harness.asserts).toHaveLength(0)
-  })
-
-  test("rejects the primary directory and invalid paths with declared errors", async () => {
-    const harness = await createHarness({ primary })
-
-    expectRpcError(
-      await harness.callRpc("add", { sessionID: harness.state.id, path: "." }),
-      "primary_directory",
-      "primary working directory",
-    )
-    expectRpcError(
-      await harness.callRpc("add", { sessionID: harness.state.id, path: primary }),
-      "primary_directory",
-      "primary working directory",
-    )
-    expectRpcError(
-      await harness.callRpc("add", { sessionID: harness.state.id, path: "../missing" }),
+        projectID: secondID,
+        path: path.join(primary, "not-a-dir.txt"),
+      }),
       "invalid_path",
-      "Directory not found",
     )
     expectRpcError(
-      await harness.callRpc("add", { sessionID: harness.state.id, path: "../plain.txt" }),
+      await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: secondID, path: "bad*" }),
       "invalid_path",
-      "Not a directory",
     )
     expectRpcError(
-      await harness.callRpc("add", { sessionID: harness.state.id, path: "../repo-*" }),
-      "invalid_path",
-      "wildcard",
-    )
-    expectRpcError(
-      await harness.callRpc("add", { sessionID: harness.state.id, path: "  " }),
-      "invalid_path",
-      "must not be empty",
+      await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: "missing", path: other }),
+      "project_not_found",
     )
 
-    expect(harness.asserts).toHaveLength(0)
-    expect(harness.updates).toHaveLength(0)
-    expect(harness.state.metadata).toBeUndefined()
-  })
+    const relative = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: secondID, path: "../other" })
+    expect(relative.ok).toBe(true)
+    if (relative.ok) expect(relative.value.path).toBe(other)
 
-  test("returns session_not_found for unknown sessions", async () => {
-    const harness = await createHarness({ primary })
-    expectRpcError(
-      await harness.callRpc("list", { sessionID: "ses_missing" }),
-      "session_not_found",
-      "ses_missing",
-    )
-    expectRpcError(
-      await harness.callRpc("add", { sessionID: "ses_missing", path: repoB }),
-      "session_not_found",
-      "ses_missing",
-    )
-    expectRpcError(
-      await harness.callRpc("remove", { sessionID: "ses_missing", path: repoB }),
-      "session_not_found",
-      "ses_missing",
-    )
-    expect(harness.asserts).toHaveLength(0)
-    expect(harness.updates).toHaveLength(0)
-  })
-
-  test("removes a directory without permission confirmation and cleans up", async () => {
-    const harness = await createHarness({
-      primary,
-      metadata: { other: "keep" },
-      permissions: [bashRule],
-    })
-    await harness.callRpc("add", { sessionID: harness.state.id, path: repoB })
-    await harness.callRpc("add", { sessionID: harness.state.id, path: repoC })
-    const updatesBeforeRemove = harness.updates.length
-
-    const removed = await harness.callRpc("remove", { sessionID: harness.state.id, path: repoB })
-    expect(removed).toEqual({ ok: true, value: { path: repoB, directories: [{ path: repoC }] } })
-    expect(harness.asserts).toHaveLength(0)
-    expect(harness.updates).toHaveLength(updatesBeforeRemove + 1)
-    expect(harness.state.metadata).toEqual({ other: "keep", [METADATA_KEY]: [{ path: repoC }] })
-
-    const realB = await realPath(repoB)
-    const rules = harness.state.permissions ?? []
-    expect(rules).not.toContainEqual({
-      action: "external_directory",
-      resource: path.join(repoB, "*"),
-      effect: "allow",
-    })
-    if (realB.toLowerCase() !== repoB.toLowerCase()) {
-      expect(rules).not.toContainEqual({
-        action: "external_directory",
-        resource: path.join(realB, "*"),
-        effect: "allow",
-      })
-    }
-    expect(rules).toContainEqual({ action: "external_directory", resource: path.join(repoC, "*"), effect: "allow" })
-    expect(rules.at(-1)).toEqual(bashRule)
-
-    const last = await harness.callRpc("remove", { sessionID: harness.state.id, path: "../repo-c" })
-    expect(last).toEqual({ ok: true, value: { path: repoC, directories: [] } })
-    expect(harness.state.metadata).toEqual({ other: "keep" })
-    expect(harness.state.permissions).toEqual([bashRule])
-  })
-
-  test("remove reports not_found and invalid_path errors", async () => {
-    const empty = await createHarness({ primary })
-    expectRpcError(
-      await empty.callRpc("remove", { sessionID: empty.state.id, path: repoB }),
-      "not_found",
-      "no additional directories",
-    )
-
-    const harness = await createHarness({ primary })
-    await harness.callRpc("add", { sessionID: harness.state.id, path: repoB })
-    const updatesBefore = harness.updates.length
-    expectRpcError(
-      await harness.callRpc("remove", { sessionID: harness.state.id, path: repoC }),
-      "not_found",
-      "Additional directory not found",
-    )
-    expectRpcError(
-      await harness.callRpc("remove", { sessionID: harness.state.id, path: "../repo-*" }),
-      "invalid_path",
-      "wildcard",
-    )
-    expect(harness.state.metadata?.[METADATA_KEY]).toHaveLength(1)
-    expect(harness.updates).toHaveLength(updatesBefore)
-    expect(harness.asserts).toHaveLength(0)
-  })
-
-  test("removes a stored directory that no longer exists on disk", async () => {
-    const harness = await createHarness({ primary })
-    await harness.callRpc("add", { sessionID: harness.state.id, path: "../repo-b" })
-    await fs.rm(repoB, { recursive: true, force: true })
-    try {
-      const removed = await harness.callRpc("remove", { sessionID: harness.state.id, path: repoB })
-      expect(removed).toEqual({ ok: true, value: { path: repoB, directories: [] } })
-      expect(harness.state.metadata?.[METADATA_KEY]).toBeUndefined()
-    } finally {
-      await fs.mkdir(repoB)
-    }
-  })
-
-  test("serializes concurrent RPC additions without losing either directory", async () => {
-    const harness = await createHarness({ primary })
-    const [first, second] = await Promise.all([
-      harness.callRpc("add", { sessionID: harness.state.id, path: repoB }),
-      harness.callRpc("add", { sessionID: harness.state.id, path: repoC }),
-    ])
-    expect(first.ok && first.value.added).toBe(true)
-    expect(second.ok && second.value.added).toBe(true)
-    expect(harness.updates).toHaveLength(2)
-    const stored = harness.state.metadata?.[METADATA_KEY] as Array<{ path: string }>
-    expect(stored.map((entry) => entry.path).sort()).toEqual([repoB, repoC].sort())
-    expect(harness.asserts).toHaveLength(0)
-  })
-
-  test("handles symlinked directories via RPC", async () => {
-    if (!alias) return
-    const harness = await createHarness({ primary })
-
-    const added = await harness.callRpc("add", { sessionID: harness.state.id, path: alias })
+    const current = await h.callRpc("createProject", { sessionID: "ses_test", name: "Here" })
+    if (!current.ok) throw new Error("setup failed")
+    const hereID = current.value.project.id
+    const added = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: hereID, path: primary })
     expect(added.ok).toBe(true)
-    const viaReal = await harness.callRpc("add", { sessionID: harness.state.id, path: repoB })
-    expect(viaReal).toMatchObject({ ok: true, value: { path: alias, added: false, updated: false } })
-    expect(harness.updates).toHaveLength(1)
-
-    const removed = await harness.callRpc("remove", { sessionID: harness.state.id, path: repoB })
-    expect(removed).toEqual({ ok: true, value: { path: alias, directories: [] } })
-    expect(harness.updates).toHaveLength(2)
-    expect(harness.asserts).toHaveLength(0)
+    if (added.ok) expect(added.value.currentProjectID).toBe(hereID)
   })
 
-  test("RPC changes are visible to context hooks and tools", async () => {
-    const harness = await createHarness({ primary })
-    const added = await harness.callRpc("add", {
-      sessionID: harness.state.id,
-      path: repoB,
-      description: "Backend",
-    })
-    expect(added.ok).toBe(true)
+  test("removeDirectory removes configured, missing-on-disk and rejects unknown entries", async () => {
+    const h = await createHarness({ primary })
+    const created = await h.callRpc("createProject", { sessionID: "ses_test", name: "Shop" })
+    if (!created.ok) throw new Error("setup failed")
+    const projectID = created.value.project.id
+    await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: repo })
+    await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: other })
 
-    const event = await harness.runHook("context")
-    expect(event.system[0]!.text).toContain(`- ${repoB} - Backend`)
-    expect(harness.updates).toHaveLength(1)
+    const removed = await h.callRpc("removeDirectory", { sessionID: "ses_test", projectID, path: repo })
+    expect(removed.ok).toBe(true)
+    if (!removed.ok) return
+    expect(removed.value.path).toBe(repo)
+    expect(removed.value.project.directories).toEqual([{ path: other }])
+    expect(removed.value.projects[0].directories).toEqual([{ path: other }])
 
-    const again = await harness.callTool("add_directory", { path: repoB, description: "Backend" })
-    expect(again.content).toContain("already an additional directory")
-    expect(harness.asserts).toHaveLength(0)
+    expectRpcError(
+      await h.callRpc("removeDirectory", { sessionID: "ses_test", projectID, path: repo }),
+      "not_found",
+      other,
+    )
+    expectRpcError(
+      await h.callRpc("removeDirectory", { sessionID: "ses_test", projectID: "missing", path: other }),
+      "project_not_found",
+    )
+    expectRpcError(
+      await h.callRpc("removeDirectory", { sessionID: "ses_test", projectID, path: "bad*" }),
+      "invalid_path",
+    )
 
-    const removed = await harness.callTool("remove_directory", { path: repoB })
-    expect(removed.content).toContain(`Removed additional directory ${repoB}`)
-    expect(harness.asserts).toHaveLength(1)
-    expect(harness.asserts[0]).toMatchObject({
-      action: "remove_directory",
-      resources: [repoB],
-      source: { type: "tool", messageID: "msg_test" },
-    })
-    expect(harness.state.metadata?.[METADATA_KEY]).toBeUndefined()
+    const empty = await h.callRpc("createProject", { sessionID: "ses_test", name: "Empty" })
+    if (!empty.ok) throw new Error("setup failed")
+    expectRpcError(
+      await h.callRpc("removeDirectory", {
+        sessionID: "ses_test",
+        projectID: empty.value.project.id,
+        path: repo,
+      }),
+      "not_found",
+    )
+
+    const doomed = path.join(root, "doomed")
+    await fs.mkdir(doomed)
+    await h.callRpc("addDirectory", { sessionID: "ses_test", projectID, path: doomed })
+    await fs.rm(doomed, { recursive: true, force: true })
+    const removedGone = await h.callRpc("removeDirectory", { sessionID: "ses_test", projectID, path: doomed })
+    expect(removedGone.ok).toBe(true)
+    if (removedGone.ok) expect(removedGone.value.project.directories).toEqual([{ path: other }])
+  })
+})
+
+describe("RPC: matching, concurrency and failures", () => {
+  test("currentProjectID follows the most specific matching project and session directory", async () => {
+    const h = await createHarness({ primary: app })
+    const parent = await h.callRpc("createProject", { sessionID: "ses_test", name: "Parent" })
+    if (!parent.ok) throw new Error("setup failed")
+    const parentID = parent.value.project.id
+    const parentAdd = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: parentID, path: work })
+    expect(parentAdd.ok).toBe(true)
+    if (parentAdd.ok) expect(parentAdd.value.currentProjectID).toBe(parentID)
+
+    const child = await h.callRpc("createProject", { sessionID: "ses_test", name: "Child" })
+    if (!child.ok) throw new Error("setup failed")
+    const childID = child.value.project.id
+    const childAdd = await h.callRpc("addDirectory", { sessionID: "ses_test", projectID: childID, path: app })
+    expect(childAdd.ok).toBe(true)
+    if (childAdd.ok) expect(childAdd.value.currentProjectID).toBe(childID)
+
+    const state = await h.callRpc("state", { sessionID: "ses_test" })
+    expect(state.ok).toBe(true)
+    if (state.ok) expect(state.value.currentProjectID).toBe(childID)
+
+    const deleted = await h.callRpc("deleteProject", { sessionID: "ses_test", projectID: childID })
+    expect(deleted.ok).toBe(true)
+    if (deleted.ok) expect(deleted.value.currentProjectID).toBe(parentID)
+
+    h.setSessionDirectory(outside)
+    const moved = await h.callRpc("state", { sessionID: "ses_test" })
+    expect(moved.ok).toBe(true)
+    if (moved.ok) expect(moved.value.currentProjectID).toBeNull()
+  })
+
+  test("serializes concurrent writes without losing projects or directories", async () => {
+    const h = await createHarness({ primary })
+    const base = await h.callRpc("createProject", { sessionID: "ses_test", name: "Base" })
+    if (!base.ok) throw new Error("setup failed")
+    const baseID = base.value.project.id
+
+    const results = await Promise.all([
+      h.callRpc("createProject", { sessionID: "ses_test", name: "Alpha" }),
+      h.callRpc("createProject", { sessionID: "ses_test", name: "Beta" }),
+      h.callRpc("addDirectory", { sessionID: "ses_test", projectID: baseID, path: repo }),
+      h.callRpc("addDirectory", { sessionID: "ses_test", projectID: baseID, path: other }),
+    ])
+    for (const result of results) expect(result.ok).toBe(true)
+
+    const state = await h.callRpc("state", { sessionID: "ses_test" })
+    expect(state.ok).toBe(true)
+    if (!state.ok) return
+    expect(state.value.projects.map((entry: Project) => entry.name).sort()).toEqual(["Alpha", "Base", "Beta"])
+    const baseProject = state.value.projects.find((entry: Project) => entry.id === baseID)
+    expect(baseProject.directories.map((entry: any) => entry.path).sort()).toEqual([other, repo].sort())
+  })
+
+  test("returns failed when storage writes fail", async () => {
+    const h = await createHarness({ primary })
+    h.setStorageSetError(new Error("disk full"))
+    expectRpcError(
+      await h.callRpc("createProject", { sessionID: "ses_test", name: "Broken" }),
+      "failed",
+      "disk full",
+    )
+    const created = await h.callRpc("state", { sessionID: "ses_test" })
+    expect(created.ok).toBe(true)
+    if (created.ok) expect(created.value.projects).toEqual([])
   })
 })

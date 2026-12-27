@@ -1,21 +1,33 @@
+import { randomUUID } from "node:crypto"
 import { Plugin, Rpc } from "@opencode/plugin"
 import { Schema } from "effect"
 import {
-  METADATA_KEY,
   directoryIdentityKeys,
   ensurePermissions,
-  formatAdditionalDirectories,
   locateDirectory,
   makeDirectoryEntry,
   normalizeDescriptionInput,
   pathKey,
-  readAdditionalDirectories,
   reconcilePermissions,
   resolveInputPath,
   serializeDirectories,
   type AdditionalDirectory,
   type SessionMetadata,
 } from "./src/directories.ts"
+import {
+  PROJECTS_STORAGE_KEY,
+  formatProjectDirectories,
+  normalizeProjectName,
+  normalizeStoredProjects,
+  projectNameKey,
+  readAppliedDirectories,
+  resolveSessionProject,
+  sameDirectoryTargets,
+  serializeProjects,
+  withAppliedDirectories,
+  withoutAppliedDirectories,
+  type Project,
+} from "./src/projects.ts"
 
 const DirectoryEntry = Schema.Struct({
   path: Schema.String,
@@ -23,61 +35,91 @@ const DirectoryEntry = Schema.Struct({
   description: Schema.optionalKey(Schema.String),
 })
 
-// RPC transports standard schemas; wrap Effect schemas so the host can validate input and encode output.
-const ListDirectoriesRpcInput = Schema.toStandardSchemaV1(
-  Schema.Struct({
-    sessionID: Schema.String,
-  }),
-)
+const ProjectEntry = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  directories: Schema.Array(DirectoryEntry),
+})
 
-const ListDirectoriesRpcOutput = Schema.toStandardSchemaV1(
-  Schema.Struct({
-    directories: Schema.Array(DirectoryEntry),
-  }),
-)
+const CurrentProjectID = Schema.NullOr(Schema.String)
 
-const AddDirectoryRpcInput = Schema.toStandardSchemaV1(
-  Schema.Struct({
-    sessionID: Schema.String,
-    path: Schema.String.annotate({
-      description:
-        "Directory to add. Absolute path, or a path relative to the session's primary working directory. A leading ~ expands to the home directory.",
-    }),
-    description: Schema.optionalKey(Schema.String).annotate({
-      description: "Optional short note describing what this repository or directory contains. An empty string clears it.",
-    }),
-  }),
-)
+const SessionRpcInput = Schema.Struct({
+  sessionID: Schema.String,
+})
 
-const AddDirectoryRpcOutput = Schema.toStandardSchemaV1(
-  Schema.Struct({
-    path: Schema.String,
-    added: Schema.Boolean,
-    updated: Schema.Boolean,
-    directories: Schema.Array(DirectoryEntry),
-  }),
-)
+const ProjectStateRpcOutput = Schema.Struct({
+  projects: Schema.Array(ProjectEntry),
+  currentProjectID: CurrentProjectID,
+})
 
-const RemoveDirectoryRpcInput = Schema.toStandardSchemaV1(
-  Schema.Struct({
-    sessionID: Schema.String,
-    path: Schema.String,
-  }),
-)
+const ProjectMutationRpcOutput = Schema.Struct({
+  project: ProjectEntry,
+  projects: Schema.Array(ProjectEntry),
+  currentProjectID: CurrentProjectID,
+})
 
-const RemoveDirectoryRpcOutput = Schema.toStandardSchemaV1(
-  Schema.Struct({
-    path: Schema.String,
-    directories: Schema.Array(DirectoryEntry),
+const CreateProjectRpcInput = Schema.Struct({
+  sessionID: Schema.String,
+  name: Schema.String.annotate({
+    description: "Display name of the new project. Leading and trailing whitespace is trimmed and inner whitespace collapsed.",
   }),
-)
+})
+
+const RenameProjectRpcInput = Schema.Struct({
+  sessionID: Schema.String,
+  projectID: Schema.String,
+  name: Schema.String.annotate({ description: "New display name for the project." }),
+})
+
+const DeleteProjectRpcInput = Schema.Struct({
+  sessionID: Schema.String,
+  projectID: Schema.String,
+})
+
+const AddDirectoryRpcInput = Schema.Struct({
+  sessionID: Schema.String,
+  projectID: Schema.String,
+  path: Schema.String.annotate({
+    description:
+      "Directory to add to the project. Absolute path, or a path relative to the session's primary working directory. A leading ~ expands to the home directory.",
+  }),
+  description: Schema.optionalKey(Schema.String).annotate({
+    description:
+      "Optional note describing what this directory contains. Omit to keep an existing note; pass an empty string to clear it.",
+  }),
+})
+
+const AddDirectoryRpcOutput = Schema.Struct({
+  path: Schema.String,
+  added: Schema.Boolean,
+  updated: Schema.Boolean,
+  project: ProjectEntry,
+  projects: Schema.Array(ProjectEntry),
+  currentProjectID: CurrentProjectID,
+})
+
+const RemoveDirectoryRpcInput = Schema.Struct({
+  sessionID: Schema.String,
+  projectID: Schema.String,
+  path: Schema.String,
+})
+
+const RemoveDirectoryRpcOutput = Schema.Struct({
+  path: Schema.String,
+  project: ProjectEntry,
+  projects: Schema.Array(ProjectEntry),
+  currentProjectID: CurrentProjectID,
+})
 
 const RpcErrorSchema = Schema.toStandardSchemaV1(Schema.Null)
 
 const RpcErrors = {
   session_not_found: RpcErrorSchema,
+  project_not_found: RpcErrorSchema,
+  duplicate_name: RpcErrorSchema,
+  directory_in_use: RpcErrorSchema,
+  invalid_name: RpcErrorSchema,
   invalid_path: RpcErrorSchema,
-  primary_directory: RpcErrorSchema,
   not_found: RpcErrorSchema,
   failed: RpcErrorSchema,
 } as const
@@ -86,48 +128,39 @@ const RpcErrors = {
 export const multiRootRpc = Rpc.define({
   id: "opencode.multi-root",
   methods: {
-    list: {
-      input: ListDirectoriesRpcInput,
-      output: ListDirectoriesRpcOutput,
+    state: {
+      input: Schema.toStandardSchemaV1(SessionRpcInput),
+      output: Schema.toStandardSchemaV1(ProjectStateRpcOutput),
       errors: RpcErrors,
     },
-    add: {
-      input: AddDirectoryRpcInput,
-      output: AddDirectoryRpcOutput,
+    createProject: {
+      input: Schema.toStandardSchemaV1(CreateProjectRpcInput),
+      output: Schema.toStandardSchemaV1(ProjectMutationRpcOutput),
       errors: RpcErrors,
     },
-    remove: {
-      input: RemoveDirectoryRpcInput,
-      output: RemoveDirectoryRpcOutput,
+    renameProject: {
+      input: Schema.toStandardSchemaV1(RenameProjectRpcInput),
+      output: Schema.toStandardSchemaV1(ProjectMutationRpcOutput),
+      errors: RpcErrors,
+    },
+    deleteProject: {
+      input: Schema.toStandardSchemaV1(DeleteProjectRpcInput),
+      output: Schema.toStandardSchemaV1(ProjectStateRpcOutput),
+      errors: RpcErrors,
+    },
+    addDirectory: {
+      input: Schema.toStandardSchemaV1(AddDirectoryRpcInput),
+      output: Schema.toStandardSchemaV1(AddDirectoryRpcOutput),
+      errors: RpcErrors,
+    },
+    removeDirectory: {
+      input: Schema.toStandardSchemaV1(RemoveDirectoryRpcInput),
+      output: Schema.toStandardSchemaV1(RemoveDirectoryRpcOutput),
       errors: RpcErrors,
     },
   },
   events: {},
 })
-
-const AddDirectoryInput = Schema.Struct({
-  path: Schema.String.annotate({
-    description:
-      "Directory to add. Absolute path, or a path relative to the session's primary working directory. A leading ~ expands to the home directory.",
-  }),
-  description: Schema.optionalKey(Schema.String).annotate({
-    description: "Optional short note describing what this repository or directory contains.",
-  }),
-})
-
-const RemoveDirectoryInput = Schema.Struct({
-  path: Schema.String.annotate({
-    description: "Path of the additional directory to remove, as listed in the session's additional directories.",
-  }),
-})
-
-const ADD_DIRECTORY_DESCRIPTION = `Add another directory or repository root to the current session so its files can be read, searched, and modified with the built-in tools.
-
-Call this only when the user explicitly asks to add or include another directory or repository in this session. The path may be absolute or relative to the session's primary working directory. After it succeeds, use absolute paths under the new root with read, glob, grep, edit, write, and patch; for shell commands, pass the root as workdir or prefix the command with cd "<root>" && ...`
-
-const REMOVE_DIRECTORY_DESCRIPTION = `Remove an additional directory root from the current session and revoke the access added for it.
-
-Call this only when the user explicitly asks to remove a directory or repository from this session. The primary working directory cannot be removed.`
 
 type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"]
 
@@ -137,8 +170,16 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback
 }
 
-function missingRemoveMessage(path: string, previous: readonly AdditionalDirectory[]): string {
-  return `Additional directory not found: ${path}. Current additional directories: ${previous.map((entry) => entry.path).join(", ")}`
+function createSerialQueue() {
+  let tail: Promise<void> = Promise.resolve()
+  return function run<T>(task: () => Promise<T>): Promise<T> {
+    const result = tail.then(task, task)
+    tail = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
 }
 
 export default Plugin.define({
@@ -167,175 +208,48 @@ export default Plugin.define({
       return result
     }
 
-    interface AuthorizeAction {
-      readonly path: string
-      readonly description?: string
-    }
-    type Authorizer = (action: AuthorizeAction) => Promise<void>
+    // Serialize all project list read-modify-write operations.
+    const withProjectsLock = createSerialQueue()
 
-    type PreparedAdd =
-      | { readonly kind: "primary"; readonly path: string }
-      | { readonly kind: "unchanged"; readonly entry: AdditionalDirectory; readonly previous: AdditionalDirectory[] }
-      | {
-          readonly kind: "updated"
-          readonly entry: AdditionalDirectory
-          readonly previous: AdditionalDirectory[]
-          readonly next: AdditionalDirectory[]
-        }
-      | {
-          readonly kind: "added"
-          readonly entry: AdditionalDirectory
-          readonly previous: AdditionalDirectory[]
-          readonly next: AdditionalDirectory[]
-        }
-
-    type AddOutcome =
-      | { readonly status: "primary"; readonly path: string }
-      | {
-          readonly status: "unchanged" | "updated" | "added"
-          readonly path: string
-          readonly directories: AdditionalDirectory[]
-        }
-
-    async function prepareAdd(
-      session: SessionSnapshot,
-      pathInput: string,
-      descriptionInput: string | undefined,
-    ): Promise<PreparedAdd> {
-      const primary = session.location.directory
-      const previous = readAdditionalDirectories(session.metadata)
-      const located = await locateDirectory(pathInput, primary)
-      const description = normalizeDescriptionInput(descriptionInput)
-      const candidate = makeDirectoryEntry(located.path, located.realPath, description)
-      const candidateKeys = directoryIdentityKeys(candidate)
-
-      let primaryKeys: string[]
-      try {
-        const locatedPrimary = await locateDirectory(primary, primary)
-        primaryKeys = directoryIdentityKeys(makeDirectoryEntry(locatedPrimary.path, locatedPrimary.realPath))
-      } catch {
-        primaryKeys = [pathKey(primary)]
-      }
-      if (candidateKeys.some((key) => primaryKeys.includes(key))) {
-        return { kind: "primary", path: located.path }
-      }
-
-      const existingIndex = previous.findIndex((entry) => {
-        const keys = directoryIdentityKeys(entry)
-        return candidateKeys.some((key) => keys.includes(key))
-      })
-
-      if (existingIndex !== -1) {
-        const existing = previous[existingIndex]!
-        if (description === existing.description) {
-          return { kind: "unchanged", entry: existing, previous }
-        }
-        const updated = makeDirectoryEntry(existing.path, existing.realPath, description)
-        const next = previous.map((entry, index) => (index === existingIndex ? updated : entry))
-        return { kind: "updated", entry: updated, previous, next }
-      }
-
-      return { kind: "added", entry: candidate, previous, next: [...previous, candidate] }
+    async function loadProjects(): Promise<Project[]> {
+      return normalizeStoredProjects(await ctx.storage.get(PROJECTS_STORAGE_KEY))
     }
 
-    async function commitAdd(
-      sessionID: string,
-      session: SessionSnapshot,
-      prepared: PreparedAdd,
-      authorize?: Authorizer,
-    ): Promise<AddOutcome> {
-      if (prepared.kind === "primary") {
-        return { status: "primary", path: prepared.path }
-      }
-      if (prepared.kind === "unchanged") {
-        const permissions = ensurePermissions(session.permissions, prepared.previous)
-        if (permissions) {
-          await ctx.session.update({ sessionID, permissions })
-        }
-        return { status: "unchanged", path: prepared.entry.path, directories: prepared.previous }
-      }
-
-      await authorize?.({ path: prepared.entry.path, description: prepared.entry.description })
-      const permissions = reconcilePermissions(session.permissions, prepared.previous, prepared.next)
-      const metadata: SessionMetadata = {
-        ...(session.metadata ?? {}),
-        [METADATA_KEY]: serializeDirectories(prepared.next),
-      }
-      await ctx.session.update({ sessionID, metadata, permissions })
-      return { status: prepared.kind, path: prepared.entry.path, directories: prepared.next }
+    async function saveProjects(projects: readonly Project[]): Promise<void> {
+      await ctx.storage.set(PROJECTS_STORAGE_KEY, serializeProjects(projects))
     }
 
-    type PreparedRemove =
-      | { readonly kind: "empty" }
-      | { readonly kind: "missing"; readonly path: string; readonly previous: AdditionalDirectory[] }
-      | {
-          readonly kind: "found"
-          readonly removed: AdditionalDirectory
-          readonly previous: AdditionalDirectory[]
-          readonly next: AdditionalDirectory[]
-        }
+    async function currentProjectIDFor(
+      projects: readonly Project[],
+      sessionDirectory: string,
+    ): Promise<string | null> {
+      const resolved = await resolveSessionProject(projects, sessionDirectory)
+      return resolved?.project.id ?? null
+    }
 
-    type RemoveOutcome =
-      | { readonly status: "empty" }
-      | { readonly status: "missing"; readonly message: string }
-      | { readonly status: "removed"; readonly path: string; readonly directories: AdditionalDirectory[] }
-
-    async function prepareRemove(session: SessionSnapshot, pathInput: string): Promise<PreparedRemove> {
-      const primary = session.location.directory
-      const previous = readAdditionalDirectories(session.metadata)
-      if (previous.length === 0) {
-        return { kind: "empty" }
+    function validateProjectName(
+      projects: readonly Project[],
+      value: string,
+      exceptID?: string,
+    ):
+      | { readonly ok: true; readonly name: string }
+      | { readonly ok: false; readonly code: "invalid_name" | "duplicate_name"; readonly message: string } {
+      const name = normalizeProjectName(value)
+      if (!name) {
+        return { ok: false, code: "invalid_name", message: "Project name must not be empty." }
       }
-
-      const lexical = resolveInputPath(pathInput, primary)
-      const keys = new Set<string>([pathKey(lexical)])
-      try {
-        const located = await locateDirectory(pathInput, primary)
-        keys.add(pathKey(located.path))
-        keys.add(pathKey(located.realPath))
-      } catch {
-        // Allow removing a stored directory that no longer exists on disk.
-      }
-      const index = previous.findIndex((entry) =>
-        directoryIdentityKeys(entry).some((key) => keys.has(key)),
+      const key = projectNameKey(name)
+      const duplicate = projects.find(
+        (project) => project.id !== exceptID && projectNameKey(project.name) === key,
       )
-      if (index === -1) {
-        return { kind: "missing", path: lexical, previous }
+      if (duplicate) {
+        return {
+          ok: false,
+          code: "duplicate_name",
+          message: `A project named "${duplicate.name}" already exists.`,
+        }
       }
-
-      const removed = previous[index]!
-      return {
-        kind: "found",
-        removed,
-        previous,
-        next: previous.filter((_, item) => item !== index),
-      }
-    }
-
-    async function commitRemove(
-      sessionID: string,
-      session: SessionSnapshot,
-      prepared: PreparedRemove,
-      authorize?: Authorizer,
-    ): Promise<RemoveOutcome> {
-      if (prepared.kind === "empty") {
-        return { status: "empty" }
-      }
-      if (prepared.kind === "missing") {
-        return { status: "missing", message: missingRemoveMessage(prepared.path, prepared.previous) }
-      }
-
-      await authorize?.({ path: prepared.removed.path })
-      const permissions = reconcilePermissions(session.permissions, prepared.previous, prepared.next)
-      const metadata: Record<string, unknown> = { ...(session.metadata ?? {}) }
-      if (prepared.next.length > 0) metadata[METADATA_KEY] = serializeDirectories(prepared.next)
-      else delete metadata[METADATA_KEY]
-      await ctx.session.update({
-        sessionID,
-        metadata: metadata as SessionMetadata,
-        permissions,
-      })
-      return { status: "removed", path: prepared.removed.path, directories: prepared.next }
+      return { ok: true, name }
     }
 
     async function loadSession(
@@ -348,34 +262,58 @@ export default Plugin.define({
       }
     }
 
-    // Make additional roots visible to the model on every request that builds a system prompt.
+    // Make project directories visible to the model on every request that builds a system prompt.
     const injectContext = async (event: HookEvent) => {
       const snapshot = await withSessionLock(event.sessionID, async () => {
-        let session
+        let session: SessionSnapshot
         try {
           session = await ctx.session.get({ sessionID: event.sessionID })
         } catch {
           return undefined
         }
-        const directories = readAdditionalDirectories(session.metadata)
-        if (directories.length === 0) return undefined
 
-        // Children and forks inherit metadata; make sure this session's permission rules cover it too.
-        const permissions = ensurePermissions(session.permissions, directories)
-        if (permissions) {
-          try {
-            await ctx.session.update({ sessionID: event.sessionID, permissions })
-          } catch {
-            // Do not fail the prompt if the session cannot be updated; the context block still helps.
-          }
+        let projects: Project[]
+        try {
+          projects = await loadProjects()
+        } catch {
+          return undefined
         }
-        return { directories, primary: session.location.directory }
+
+        const resolved = await resolveSessionProject(projects, session.location.directory)
+        const next = resolved?.directories ?? []
+        const previous = readAppliedDirectories(session.metadata)
+        const changed = !sameDirectoryTargets(previous, next)
+
+        try {
+          if (changed) {
+            const permissions = reconcilePermissions(session.permissions, previous, next)
+            const metadata =
+              next.length > 0
+                ? withAppliedDirectories(session.metadata, next)
+                : withoutAppliedDirectories(session.metadata)
+            await ctx.session.update({
+              sessionID: event.sessionID,
+              metadata: metadata as SessionMetadata,
+              permissions,
+            })
+          } else if (next.length > 0) {
+            const permissions = ensurePermissions(session.permissions, next)
+            if (permissions) {
+              await ctx.session.update({ sessionID: event.sessionID, permissions })
+            }
+          }
+        } catch {
+          // Do not fail the prompt if the session cannot be updated; the context block still helps.
+        }
+
+        if (!resolved || next.length === 0) return undefined
+        return { projectName: resolved.project.name, directories: next, primary: session.location.directory }
       })
       if (!snapshot) return
 
       event.system.push({
         type: "text",
-        text: formatAdditionalDirectories(snapshot.directories, snapshot.primary),
+        text: formatProjectDirectories(snapshot.directories, snapshot.primary, snapshot.projectName),
       })
     }
 
@@ -383,189 +321,251 @@ export default Plugin.define({
     await ctx.session.hook("compaction", injectContext)
     await ctx.session.hook("generate", injectContext)
 
-    await ctx.tool.transform((tools) => {
-      tools.add({
-        name: "add_directory",
-        description: ADD_DIRECTORY_DESCRIPTION,
-        input: AddDirectoryInput,
-        options: { codemode: false, permission: "add_directory" },
-        execute: async (input, context) => {
-          return withSessionLock(context.sessionID, async () => {
-            const session = await ctx.session.get({ sessionID: context.sessionID })
-            const prepared = await prepareAdd(session, input.path, input.description)
-            const outcome = await commitAdd(context.sessionID, session, prepared, async (action) => {
-              await ctx.permission.assert({
-                sessionID: context.sessionID,
-                action: "add_directory",
-                resources: [action.path],
-                save: [action.path],
-                metadata: { path: action.path, ...(action.description ? { description: action.description } : {}) },
-                source: { type: "tool", messageID: context.messageID, id: context.id },
-              })
-            })
-
-            switch (outcome.status) {
-              case "primary":
-                return {
-                  content: `${outcome.path} is already the session's primary working directory. No additional directory was added.`,
-                  metadata: { path: outcome.path, added: false },
-                }
-              case "unchanged":
-                return {
-                  content: `${outcome.path} is already an additional directory in this session.`,
-                  metadata: {
-                    path: outcome.path,
-                    added: false,
-                    directories: outcome.directories.map((entry) => entry.path),
-                  },
-                }
-              case "updated":
-                return {
-                  content: `Updated the description for additional directory ${outcome.path}.`,
-                  metadata: {
-                    path: outcome.path,
-                    added: false,
-                    directories: outcome.directories.map((entry) => entry.path),
-                  },
-                }
-              case "added":
-                return {
-                  content: `Added additional directory ${outcome.path} to this session. Use absolute paths under this root with read, glob, grep, edit, write, and patch, and pass it as workdir for shell commands.`,
-                  metadata: {
-                    path: outcome.path,
-                    added: true,
-                    directories: outcome.directories.map((entry) => entry.path),
-                  },
-                }
-            }
-          })
-        },
-      })
-
-      tools.add({
-        name: "remove_directory",
-        description: REMOVE_DIRECTORY_DESCRIPTION,
-        input: RemoveDirectoryInput,
-        options: { codemode: false, permission: "remove_directory" },
-        execute: async (input, context) => {
-          return withSessionLock(context.sessionID, async () => {
-            const session = await ctx.session.get({ sessionID: context.sessionID })
-            const prepared = await prepareRemove(session, input.path)
-            if (prepared.kind === "empty") {
-              throw new Error("This session has no additional directories to remove.")
-            }
-            const outcome = await commitRemove(context.sessionID, session, prepared, async (action) => {
-              await ctx.permission.assert({
-                sessionID: context.sessionID,
-                action: "remove_directory",
-                resources: [action.path],
-                save: [action.path],
-                metadata: { path: action.path },
-                source: { type: "tool", messageID: context.messageID, id: context.id },
-              })
-            })
-            if (outcome.status === "empty") {
-              throw new Error("This session has no additional directories to remove.")
-            }
-            if (outcome.status === "missing") {
-              throw new Error(outcome.message)
-            }
-            return {
-              content: `Removed additional directory ${outcome.path} from this session.`,
-              metadata: {
-                path: outcome.path,
-                directories: outcome.directories.map((entry) => entry.path),
-              },
-            }
-          })
-        },
-      })
-    })
-
     await ctx.rpc.register(multiRootRpc, {
-      list: async (input, context) => {
-        return withSessionLock(input.sessionID, async () => {
+      state: async (input, context) => {
+        const loaded = await loadSession(input.sessionID)
+        if (!loaded.ok) return context.error("session_not_found", loaded.message, null)
+        let projects: Project[]
+        try {
+          projects = await loadProjects()
+        } catch (error) {
+          return context.error("failed", errorMessage(error, "Unable to load projects."), null)
+        }
+        const currentProjectID = await currentProjectIDFor(projects, loaded.session.location.directory)
+        return { projects, currentProjectID }
+      },
+      createProject: async (input, context) => {
+        return withProjectsLock(async () => {
           const loaded = await loadSession(input.sessionID)
-          if (!loaded.ok) {
-            return context.error("session_not_found", loaded.message, null)
+          if (!loaded.ok) return context.error("session_not_found", loaded.message, null)
+          let projects: Project[]
+          try {
+            projects = await loadProjects()
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to load projects."), null)
           }
-          return { directories: readAdditionalDirectories(loaded.session.metadata) }
+          const validated = validateProjectName(projects, input.name)
+          if (!validated.ok) return context.error(validated.code, validated.message, null)
+          const created: Project = { id: randomUUID(), name: validated.name, directories: [] }
+          const next = [...projects, created]
+          try {
+            await saveProjects(next)
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to save projects."), null)
+          }
+          const currentProjectID = await currentProjectIDFor(next, loaded.session.location.directory)
+          return { project: created, projects: next, currentProjectID }
         })
       },
-      add: async (input, context) => {
-        return withSessionLock(input.sessionID, async () => {
+      renameProject: async (input, context) => {
+        return withProjectsLock(async () => {
           const loaded = await loadSession(input.sessionID)
-          if (!loaded.ok) {
-            return context.error("session_not_found", loaded.message, null)
-          }
-          const session = loaded.session
-
-          let prepared: PreparedAdd
+          if (!loaded.ok) return context.error("session_not_found", loaded.message, null)
+          let projects: Project[]
           try {
-            prepared = await prepareAdd(session, input.path, input.description)
+            projects = await loadProjects()
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to load projects."), null)
+          }
+          const project = projects.find((entry) => entry.id === input.projectID)
+          if (!project) {
+            return context.error("project_not_found", `Project not found: ${input.projectID}`, null)
+          }
+          const validated = validateProjectName(projects, input.name, project.id)
+          if (!validated.ok) return context.error(validated.code, validated.message, null)
+          const next = projects.map((entry) =>
+            entry.id === project.id ? { ...entry, name: validated.name } : entry,
+          )
+          try {
+            await saveProjects(next)
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to save projects."), null)
+          }
+          const updated = next.find((entry) => entry.id === project.id)!
+          const currentProjectID = await currentProjectIDFor(next, loaded.session.location.directory)
+          return { project: updated, projects: next, currentProjectID }
+        })
+      },
+      deleteProject: async (input, context) => {
+        return withProjectsLock(async () => {
+          const loaded = await loadSession(input.sessionID)
+          if (!loaded.ok) return context.error("session_not_found", loaded.message, null)
+          let projects: Project[]
+          try {
+            projects = await loadProjects()
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to load projects."), null)
+          }
+          if (!projects.some((entry) => entry.id === input.projectID)) {
+            return context.error("project_not_found", `Project not found: ${input.projectID}`, null)
+          }
+          const next = projects.filter((entry) => entry.id !== input.projectID)
+          try {
+            await saveProjects(next)
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to save projects."), null)
+          }
+          const currentProjectID = await currentProjectIDFor(next, loaded.session.location.directory)
+          return { projects: next, currentProjectID }
+        })
+      },
+      addDirectory: async (input, context) => {
+        return withProjectsLock(async () => {
+          const loaded = await loadSession(input.sessionID)
+          if (!loaded.ok) return context.error("session_not_found", loaded.message, null)
+          let projects: Project[]
+          try {
+            projects = await loadProjects()
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to load projects."), null)
+          }
+          const project = projects.find((entry) => entry.id === input.projectID)
+          if (!project) {
+            return context.error("project_not_found", `Project not found: ${input.projectID}`, null)
+          }
+
+          let located
+          try {
+            located = await locateDirectory(input.path, loaded.session.location.directory)
           } catch (error) {
             return context.error("invalid_path", errorMessage(error, "Invalid directory path."), null)
           }
-          if (prepared.kind === "primary") {
+          const candidate = makeDirectoryEntry(located.path, located.realPath)
+          const candidateKeys = directoryIdentityKeys(candidate)
+
+          const owner = projects.find(
+            (entry) =>
+              entry.id !== project.id &&
+              entry.directories.some((directory) =>
+                directoryIdentityKeys(directory).some((key) => candidateKeys.includes(key)),
+              ),
+          )
+          if (owner) {
             return context.error(
-              "primary_directory",
-              `${prepared.path} is already the session's primary working directory.`,
+              "directory_in_use",
+              `Directory ${located.path} already belongs to project "${owner.name}".`,
               null,
             )
           }
 
-          let outcome: AddOutcome
-          try {
-            outcome = await commitAdd(input.sessionID, session, prepared)
-          } catch (error) {
-            return context.error("failed", errorMessage(error, "Unable to update the session."), null)
-          }
-          if (outcome.status === "primary") {
-            return context.error(
-              "primary_directory",
-              `${outcome.path} is already the session's primary working directory.`,
-              null,
+          const existingIndex = project.directories.findIndex((directory) =>
+            directoryIdentityKeys(directory).some((key) => candidateKeys.includes(key)),
+          )
+          let updatedProject: Project
+          let added = false
+          let updated = false
+          let resultPath = located.path
+          if (existingIndex !== -1) {
+            const existing = project.directories[existingIndex]!
+            resultPath = existing.path
+            const nextDescription =
+              input.description === undefined
+                ? existing.description
+                : normalizeDescriptionInput(input.description)
+            if (nextDescription === existing.description) {
+              updatedProject = project
+            } else {
+              const replacement = makeDirectoryEntry(existing.path, existing.realPath, nextDescription)
+              updatedProject = {
+                ...project,
+                directories: project.directories.map((directory, index) =>
+                  index === existingIndex ? replacement : directory,
+                ),
+              }
+              updated = true
+            }
+          } else {
+            const entry = makeDirectoryEntry(
+              located.path,
+              located.realPath,
+              input.description === undefined ? undefined : normalizeDescriptionInput(input.description),
             )
+            updatedProject = { ...project, directories: [...project.directories, entry] }
+            added = true
           }
+
+          let next = projects
+          if (added || updated) {
+            next = projects.map((entry) => (entry.id === project.id ? updatedProject : entry))
+            try {
+              await saveProjects(next)
+            } catch (error) {
+              return context.error("failed", errorMessage(error, "Unable to save projects."), null)
+            }
+          }
+          const currentProjectID = await currentProjectIDFor(next, loaded.session.location.directory)
           return {
-            path: outcome.path,
-            added: outcome.status === "added",
-            updated: outcome.status === "updated",
-            directories: outcome.directories,
+            path: resultPath,
+            added,
+            updated,
+            project: updatedProject,
+            projects: next,
+            currentProjectID,
           }
         })
       },
-      remove: async (input, context) => {
-        return withSessionLock(input.sessionID, async () => {
+      removeDirectory: async (input, context) => {
+        return withProjectsLock(async () => {
           const loaded = await loadSession(input.sessionID)
-          if (!loaded.ok) {
-            return context.error("session_not_found", loaded.message, null)
-          }
-          const session = loaded.session
-
-          let prepared: PreparedRemove
+          if (!loaded.ok) return context.error("session_not_found", loaded.message, null)
+          let projects: Project[]
           try {
-            prepared = await prepareRemove(session, input.path)
+            projects = await loadProjects()
+          } catch (error) {
+            return context.error("failed", errorMessage(error, "Unable to load projects."), null)
+          }
+          const project = projects.find((entry) => entry.id === input.projectID)
+          if (!project) {
+            return context.error("project_not_found", `Project not found: ${input.projectID}`, null)
+          }
+          if (project.directories.length === 0) {
+            return context.error("not_found", "This project has no directories to remove.", null)
+          }
+
+          let lexical: string
+          try {
+            lexical = resolveInputPath(input.path, loaded.session.location.directory)
           } catch (error) {
             return context.error("invalid_path", errorMessage(error, "Invalid directory path."), null)
           }
-          if (prepared.kind === "empty") {
-            return context.error("not_found", "This session has no additional directories to remove.", null)
+          const keys = new Set<string>([pathKey(lexical)])
+          try {
+            const located = await locateDirectory(input.path, loaded.session.location.directory)
+            keys.add(pathKey(located.path))
+            keys.add(pathKey(located.realPath))
+          } catch {
+            // Allow removing a stored directory that no longer exists on disk.
+          }
+          const index = project.directories.findIndex((directory) =>
+            directoryIdentityKeys(directory).some((key) => keys.has(key)),
+          )
+          if (index === -1) {
+            const list = project.directories.map((entry) => entry.path).join(", ")
+            return context.error(
+              "not_found",
+              `Directory not found in project "${project.name}": ${lexical}. Current directories: ${list}`,
+              null,
+            )
           }
 
-          let outcome: RemoveOutcome
+          const removed = project.directories[index]!
+          const updatedProject: Project = {
+            ...project,
+            directories: project.directories.filter((_, item) => item !== index),
+          }
+          const next = projects.map((entry) => (entry.id === project.id ? updatedProject : entry))
           try {
-            outcome = await commitRemove(input.sessionID, session, prepared)
+            await saveProjects(next)
           } catch (error) {
-            return context.error("failed", errorMessage(error, "Unable to update the session."), null)
+            return context.error("failed", errorMessage(error, "Unable to save projects."), null)
           }
-          if (outcome.status === "empty") {
-            return context.error("not_found", "This session has no additional directories to remove.", null)
+          const currentProjectID = await currentProjectIDFor(next, loaded.session.location.directory)
+          return {
+            path: removed.path,
+            project: updatedProject,
+            projects: next,
+            currentProjectID,
           }
-          if (outcome.status === "missing") {
-            return context.error("not_found", outcome.message, null)
-          }
-          return { path: outcome.path, directories: outcome.directories }
         })
       },
     })

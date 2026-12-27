@@ -2,9 +2,6 @@ import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-/** Key under which additional directory roots are stored in Session metadata. */
-export const METADATA_KEY = "opencode.multiRoot.directories"
-
 export type JsonValue = string | number | boolean | null | JsonValue[] | { readonly [key: string]: JsonValue }
 export type SessionMetadata = { readonly [key: string]: JsonValue }
 
@@ -149,12 +146,6 @@ export function readDirectoryList(raw: unknown): AdditionalDirectory[] {
   return result
 }
 
-/** Read and validate additional directories from session metadata. Never throws on malformed data. */
-export function readAdditionalDirectories(metadata: unknown): AdditionalDirectory[] {
-  if (!isRecord(metadata)) return []
-  return readDirectoryList(metadata[METADATA_KEY])
-}
-
 /** All known spellings of a directory, as comparison keys. */
 export function directoryIdentityKeys(directory: Pick<AdditionalDirectory, "path" | "realPath">): string[] {
   const keys = [pathKey(directory.path)]
@@ -233,26 +224,3 @@ export function ensurePermissions(
   return [...missing, ...(current ?? [])]
 }
 
-/** System prompt block injected into every request for a session with additional directories. */
-export function formatAdditionalDirectories(
-  directories: readonly AdditionalDirectory[],
-  primaryDirectory: string,
-): string {
-  const lines = [
-    "<additional_directories>",
-    `The user added the following additional directory roots to this session. The primary working directory is ${primaryDirectory}.`,
-    "",
-    ...directories.map((directory) => {
-      const description = directory.description ? ` - ${directory.description}` : ""
-      return `- ${directory.path}${description}`
-    }),
-    "",
-    "These roots are authorized in this session for reading, searching, and modifying files in addition to the primary working directory:",
-    "- Use read, edit, write, and patch with absolute paths under these roots. Never resolve these roots relative to the primary working directory.",
-    "- Use glob and grep with `path` set to the absolute root (or a path inside it).",
-    '- For shell commands inside one of these roots, pass the absolute root as `workdir`, or use `cd "<root>" && ...`. The default shell working directory remains the primary working directory.',
-    "- Treat these roots as part of the user's current request scope. Search and inspect them directly when relevant instead of asking the user for their location.",
-    "</additional_directories>",
-  ]
-  return lines.join("\n")
-}

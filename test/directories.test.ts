@@ -3,15 +3,12 @@ import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
-  METADATA_KEY,
   directoryIdentityKeys,
   directoryRules,
   ensurePermissions,
-  formatAdditionalDirectories,
   locateDirectory,
   makeDirectoryEntry,
   permissionRulesForDirectories,
-  readAdditionalDirectories,
   reconcilePermissions,
   resolveInputPath,
   serializeDirectories,
@@ -95,44 +92,6 @@ describe("locateDirectory", () => {
 })
 
 describe("metadata helpers", () => {
-  test("readAdditionalDirectories tolerates malformed metadata", () => {
-    expect(readAdditionalDirectories(undefined)).toEqual([])
-    expect(readAdditionalDirectories(null)).toEqual([])
-    expect(readAdditionalDirectories("oops")).toEqual([])
-    expect(readAdditionalDirectories({ [METADATA_KEY]: "oops" })).toEqual([])
-    expect(readAdditionalDirectories({ [METADATA_KEY]: [null, 42, {}, { path: "" }] })).toEqual([])
-  })
-
-  test("reads legacy string entries and full entries", () => {
-    const input = {
-      other: true,
-      [METADATA_KEY]: [
-        repo,
-        { path: primary, description: "  Main   repository  " },
-        { path: path.join(root, "with-real"), realPath: path.join(root, "target") },
-      ],
-    }
-    expect(readAdditionalDirectories(input)).toEqual([
-      { path: repo },
-      { path: primary, description: "Main repository" },
-      { path: path.join(root, "with-real"), realPath: path.join(root, "target") },
-    ])
-  })
-
-  test("skips relative paths, wildcard paths and duplicates", () => {
-    const input = {
-      [METADATA_KEY]: ["relative/repo", path.join(root, "*"), repo, { path: repo, description: "duplicate" }],
-    }
-    expect(readAdditionalDirectories(input)).toEqual([{ path: repo }])
-  })
-
-  test("deduplicates entries that point at the same canonical path", () => {
-    const input = {
-      [METADATA_KEY]: [{ path: repo }, { path: path.join(root, "alias-spelling"), realPath: repo }],
-    }
-    expect(readAdditionalDirectories(input)).toEqual([{ path: repo }])
-  })
-
   test("makeDirectoryEntry omits empty descriptions and redundant real paths", () => {
     expect(makeDirectoryEntry(repo, repo, "   ")).toEqual({ path: repo })
     expect(makeDirectoryEntry(repo, path.join(root, "target"), "repo")).toEqual({
@@ -199,26 +158,5 @@ describe("permission rules", () => {
   test("session rules placed after the grant still override it", () => {
     const rules = reconcilePermissions([userDeny], [], [a])
     expect(rules).toEqual([...directoryRules(a), userDeny])
-  })
-})
-
-describe("formatAdditionalDirectories", () => {
-  test("lists roots with descriptions and primary path guidance", () => {
-    const text = formatAdditionalDirectories(
-      [
-        { path: repo, description: "frontend" },
-        { path: primary },
-      ],
-      primary,
-    )
-    expect(text).toContain("<additional_directories>")
-    expect(text).toContain(`- ${repo} - frontend`)
-    expect(text).toContain(`- ${primary}\n`)
-    expect(text).toContain(`primary working directory is ${primary}`)
-    expect(text).toContain("absolute paths")
-    expect(text).toContain("glob and grep")
-    expect(text).toContain("workdir")
-    expect(text).toContain("</additional_directories>")
-    expect(text).not.toContain("undefined")
   })
 })
