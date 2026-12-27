@@ -1,6 +1,6 @@
 {
   "panel.title": "Project directories",
-  "panel.description": "Automatically add the noted directories of a project to every session that belongs to it.",
+  "panel.description": "Auto-inject project directories",
   "command.open": "Project directories: Toggle panel",
   "command.description": "Open or toggle the Project directories side panel",
   "refresh": "Refresh",
@@ -13,9 +13,13 @@
   "confirmDelete.body": "Delete project “{{name}}”? This only removes the project configuration. Files on disk are not deleted.",
   "confirm.delete": "Delete",
   "currentBadge": "Current",
+  "session.current": "Current session",
   "session.using": "This session automatically uses project: {{name}}",
+  "session.injectedBadge": "Auto-injected",
+  "session.noMatchBadge": "No match",
   "session.unmatched.title": "This session does not belong to a project",
-  "session.unmatched.hint": "Current session directory: {{directory}}. Add this directory or one of its parent directories to a project and the session will match it automatically.",
+  "session.unmatched.hint": "Add this directory or a parent directory to a project below and the session will match it automatically.",
+  "directoryCount": "{{count}} directories",
   "loading": "Loading projects…",
   "retry": "Retry",
   "empty.title": "No projects yet",
@@ -42,5 +46,6 @@
   "error.duplicateName": "A project with that name already exists.",
   "error.directoryInUse": "That directory already belongs to another project.",
   "error.projectNotFound": "The project does not exist and may have been deleted.",
-  "error.notFound": "The directory does not exist or has been removed."
+  "error.notFound": "The directory does not exist or has been removed.",
+  "error.loadTitle": "Could not load"
 }

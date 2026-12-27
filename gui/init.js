@@ -502,6 +502,93 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    const AVATAR_COLORS = [
+        "avatar-orange",
+        "avatar-yellow",
+        "avatar-cyan",
+        "avatar-green",
+        "avatar-red",
+        "avatar-pink",
+        "avatar-blue",
+        "avatar-purple",
+    ];
+
+    function hashString(value) {
+        let hash = 0;
+        for (let index = 0; index < value.length; index += 1) {
+            hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+        }
+        return hash;
+    }
+
+    function avatarColor(project) {
+        const seed = String((project && (project.id || project.name)) || "project");
+        return AVATAR_COLORS[hashString(seed) % AVATAR_COLORS.length];
+    }
+
+    function avatarInitial(project) {
+        const name = String((project && project.name) || "?").trim();
+        const first = Array.from(name)[0] || "?";
+        return first.toUpperCase();
+    }
+
+    function avatarTile(project, key) {
+        return ui.box(
+            {
+                key: key,
+                w: 26,
+                h: 26,
+                center: true,
+                radius: 8,
+                fill: avatarColor(project),
+                border: "avatar-ring",
+                borderWidth: 1,
+                shrink: false,
+            },
+            [
+                ui.text(avatarInitial(project), {
+                    key: "avatar-text",
+                    size: 12,
+                    weight: "semibold",
+                    lineHeight: 14,
+                    color: "avatar-text",
+                    noWrap: true,
+                }),
+            ],
+        );
+    }
+
+    function iconTile(icon, options) {
+        const opts = options || {};
+        const size = typeof opts.size === "number" ? opts.size : 20;
+        const tileProps = {
+            key: opts.key || "icon-tile",
+            w: size,
+            h: size,
+            center: true,
+            radius: opts.radius === undefined ? 6 : opts.radius,
+            fill: opts.fill || "surface-2",
+            border: opts.border,
+            borderWidth: opts.border ? 1 : undefined,
+            shrink: false,
+        };
+        if (opts.gradient) {
+            tileProps.gradient = opts.gradient;
+            tileProps.angle = opts.angle === undefined ? 135 : opts.angle;
+        }
+        return ui.box(tileProps, [
+            ui.icon(icon, {
+                key: "icon",
+                size: opts.iconSize || 12,
+                color: opts.color || "icon-weak",
+            }),
+        ]);
+    }
+
+    function statusDot(color) {
+        return ui.box({ key: "status-dot", w: 6, h: 6, radius: 999, fill: color, shrink: false });
+    }
+
     function errorBanner(key, message) {
         return ui.row(
             {
@@ -509,23 +596,26 @@ module.exports = plugin.defineWindow((ctx) => {
                 role: "alert",
                 w: "full",
                 gap: 6,
-                px: 8,
-                py: 6,
-                radius: 4,
+                px: 9,
+                py: 7,
+                radius: 8,
                 fill: "status-danger-bg",
+                border: "border-weak",
+                borderWidth: 1,
                 align: "start",
             },
             [
                 ui.icon("circle-exclamation", {
                     key: "icon",
-                    size: 14,
+                    size: 13,
                     color: "status-danger-strong",
                     mt: 1,
+                    shrink: false,
                 }),
                 ui.text(message, {
                     key: "text",
-                    size: 12,
-                    lineHeight: 16,
+                    size: 11,
+                    lineHeight: 15,
                     color: "status-danger-strong",
                     wrap: true,
                     grow: 1,
@@ -536,12 +626,65 @@ module.exports = plugin.defineWindow((ctx) => {
         );
     }
 
+    function loadErrorCard(view, message) {
+        return ui.col(
+            {
+                key: "load-error",
+                role: "alert",
+                w: "full",
+                gap: 7,
+                pad: 10,
+                radius: 10,
+                fill: "status-danger-bg",
+                border: "border-weak",
+                borderWidth: 1,
+            },
+            [
+                ui.row({ key: "load-error-head", w: "full", gap: 6, align: "center" }, [
+                    ui.icon("circle-exclamation", {
+                        key: "load-error-icon",
+                        size: 14,
+                        color: "status-danger-strong",
+                        shrink: false,
+                    }),
+                    ui.text(I18n.T("error.loadTitle"), {
+                        key: "load-error-title",
+                        size: 12,
+                        weight: "semibold",
+                        lineHeight: 16,
+                        color: "status-danger-strong",
+                        grow: 1,
+                        truncate: true,
+                    }),
+                ]),
+                ui.text(message, {
+                    key: "text",
+                    size: 11,
+                    lineHeight: 15,
+                    color: "status-danger-strong",
+                    wrap: true,
+                    selectable: true,
+                }),
+                ui.row({ key: "load-error-actions", w: "full", justify: "end" }, [
+                    ui.button({
+                        key: "retry",
+                        text: I18n.T("retry"),
+                        icon: "refresh",
+                        size: "small",
+                        variant: "outline",
+                        onPress: view.Handler(() => retryLoad()),
+                    }),
+                ]),
+            ],
+        );
+    }
+
     function pathText(value, key) {
         return ui.text(value, {
             key: key,
             help: value,
-            size: 12,
-            lineHeight: 16,
+            size: 11,
+            lineHeight: 15,
             color: "text-chrome",
             mono: true,
             truncate: true,
@@ -551,188 +694,399 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function header(view) {
-        return ui.row({ key: "panel-header", w: "full", px: 12, py: 8, gap: 6, align: "center" }, [
-            ui.text(I18n.T("panel.title"), {
-                key: "panel-title",
-                size: 13,
-                weight: "semibold",
-                lineHeight: 18,
-                color: "text-chrome",
-                truncate: true,
-                grow: 1,
-                shrink: true,
-                minW: 0,
-            }),
-            state.loading && state.loaded
-                ? ui.loader({ key: "refreshing", size: 12 })
-                : ui.spacer({ key: "header-spacer" }),
-            ui.iconButton({
-                key: "refresh",
-                icon: "refresh",
-                size: "small",
-                variant: "ghost-muted",
-                label: I18n.T("refresh"),
-                help: I18n.T("refresh"),
-                disabled: state.loading || state.pending !== null,
-                onPress: view.Handler(() => refreshFromUI()),
-            }),
-            ui.button({
-                key: "new-project",
-                text: I18n.T("newProject"),
-                icon: "plus",
-                size: "small",
-                variant: "primary",
-                disabled: state.pending !== null,
-                onPress: view.Handler(() => startCreate()),
-            }),
-        ]);
+        return ui.frame(
+            {
+                key: "panel-header-band",
+                direction: "row",
+                w: "full",
+                px: 12,
+                pt: 10,
+                pb: 10,
+                gap: 8,
+                align: "center",
+                gradient: ["surface-1", "bg-base"],
+                angle: 180,
+                borderSides: [0, 0, 1, 0],
+                border: "border-weak",
+            },
+            [
+                ui.box(
+                    {
+                        key: "panel-icon-tile",
+                        w: 30,
+                        h: 30,
+                        center: true,
+                        radius: 9,
+                        gradient: ["accent", "accent-hover"],
+                        angle: 135,
+                        shrink: false,
+                    },
+                    [ui.icon("folder", { key: "panel-icon", size: 16, color: "icon-on-accent" })],
+                ),
+                ui.col({ key: "panel-heading", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+                    ui.text(I18n.T("panel.title"), {
+                        key: "panel-title",
+                        size: 14,
+                        weight: "semibold",
+                        lineHeight: 18,
+                        color: "text-strong",
+                        truncate: true,
+                    }),
+                    ui.text(I18n.T("panel.description"), {
+                        key: "panel-subtitle",
+                        size: 11,
+                        lineHeight: 14,
+                        color: "text-weak",
+                        truncate: true,
+                    }),
+                ]),
+                state.loading && state.loaded ? ui.loader({ key: "refreshing", size: 11 }) : null,
+                ui.iconButton({
+                    key: "refresh",
+                    icon: "refresh",
+                    size: "small",
+                    variant: "ghost-muted",
+                    label: I18n.T("refresh"),
+                    help: I18n.T("refresh"),
+                    disabled: state.loading || state.pending !== null,
+                    onPress: view.Handler(() => refreshFromUI()),
+                }),
+                ui.button({
+                    key: "new-project",
+                    text: I18n.T("newProject"),
+                    icon: "plus",
+                    size: "small",
+                    variant: "primary",
+                    disabled: state.pending !== null,
+                    onPress: view.Handler(() => startCreate()),
+                }),
+            ],
+        );
     }
 
     function statusBlock() {
         const current = state.currentProjectID === null ? null : findProject(state.currentProjectID);
         if (current != null) {
-            return ui.col({ key: "session-status", w: "full", px: 12, py: 6, gap: 2, fill: "surface-1" }, [
-                ui.text(I18n.T("session.using", { name: current.name }), {
-                    key: "session-status-text",
+            return ui.col(
+                {
+                    key: "session-status",
+                    role: "group",
+                    label: I18n.T("session.using", { name: current.name }),
+                    w: "full",
+                    gap: 7,
+                    pad: 10,
+                    radius: 10,
+                    gradient: ["accent-subtle", "surface-1"],
+                    angle: 135,
+                    border: "border-weak",
+                    borderWidth: 1,
+                },
+                [
+                    ui.row({ key: "session-status-head", w: "full", gap: 6, align: "center" }, [
+                        statusDot("status-success"),
+                        ui.text(I18n.T("session.current"), {
+                            key: "session-current-label",
+                            size: 11,
+                            weight: "semibold",
+                            lineHeight: 14,
+                            color: "text-weak",
+                            grow: 1,
+                            truncate: true,
+                        }),
+                        ui.badge({
+                            key: "session-injected-badge",
+                            text: I18n.T("session.injectedBadge"),
+                            variant: "accent",
+                        }),
+                    ]),
+                    ui.row({ key: "session-status-main", w: "full", gap: 8, align: "center", minW: 0 }, [
+                        avatarTile(current, "session-avatar"),
+                        ui.text(I18n.T("session.using", { name: current.name }), {
+                            key: "session-status-text",
+                            size: 13,
+                            weight: "semibold",
+                            lineHeight: 17,
+                            color: "text-strong",
+                            wrap: true,
+                            grow: 1,
+                            shrink: true,
+                            minW: 0,
+                        }),
+                    ]),
+                ],
+            );
+        }
+        return ui.col(
+            {
+                key: "session-status",
+                w: "full",
+                gap: 6,
+                pad: 10,
+                radius: 10,
+                gradient: ["surface-1", "surface-2"],
+                angle: 135,
+                border: "border-weak",
+                borderWidth: 1,
+            },
+            [
+                ui.row({ key: "session-status-head", w: "full", gap: 6, align: "center" }, [
+                    ui.icon("info", {
+                        key: "session-unmatched-icon",
+                        size: 13,
+                        color: "icon-weaker",
+                        shrink: false,
+                    }),
+                    ui.text(I18n.T("session.current"), {
+                        key: "session-current-label",
+                        size: 11,
+                        weight: "semibold",
+                        lineHeight: 14,
+                        color: "text-weaker",
+                        grow: 1,
+                        truncate: true,
+                    }),
+                    ui.badge({
+                        key: "session-no-match-badge",
+                        text: I18n.T("session.noMatchBadge"),
+                        variant: "neutral",
+                    }),
+                ]),
+                ui.text(I18n.T("session.unmatched.title"), {
+                    key: "session-unmatched-title",
                     size: 12,
+                    weight: "semibold",
                     lineHeight: 16,
-                    color: "text-chrome",
+                    color: "text-strong",
                     wrap: true,
                 }),
-            ]);
-        }
-        return ui.col({ key: "session-status", w: "full", px: 12, py: 6, gap: 2, fill: "surface-1" }, [
-            ui.text(I18n.T("session.unmatched.title"), {
-                key: "session-unmatched-title",
-                size: 12,
-                weight: "medium",
-                lineHeight: 16,
-                color: "text-chrome",
-                wrap: true,
-            }),
-            ui.text(I18n.T("session.unmatched.hint", { directory: state.sessionDirectory || "" }), {
-                key: "session-unmatched-hint",
-                size: 12,
-                lineHeight: 16,
-                color: "text-weak",
-                wrap: true,
-            }),
-        ]);
+                ui.text(I18n.T("session.unmatched.hint"), {
+                    key: "session-unmatched-hint",
+                    size: 11,
+                    lineHeight: 15,
+                    color: "text-weak",
+                    wrap: true,
+                }),
+                ui.row(
+                    {
+                        key: "session-directory",
+                        w: "full",
+                        gap: 5,
+                        px: 7,
+                        py: 4,
+                        radius: 6,
+                        fill: "surface-2",
+                        border: "border-weak",
+                        borderWidth: 1,
+                        align: "center",
+                        minW: 0,
+                    },
+                    [
+                        ui.icon("folder", {
+                            key: "session-directory-icon",
+                            size: 11,
+                            color: "icon-weaker",
+                            shrink: false,
+                        }),
+                        ui.text(state.sessionDirectory || "", {
+                            key: "session-directory-path",
+                            help: state.sessionDirectory || "",
+                            size: 11,
+                            lineHeight: 14,
+                            color: "text-weak",
+                            mono: true,
+                            truncate: true,
+                            dir: "ltr",
+                            grow: 1,
+                            shrink: true,
+                            minW: 0,
+                        }),
+                    ],
+                ),
+            ],
+        );
     }
 
-    function loadingRow() {
-        return ui.row({ key: "panel-loading", w: "full", gap: 8, px: 12, py: 10, align: "center" }, [
-            ui.loader({ key: "loader", size: 14 }),
-            ui.text(I18n.T("loading"), {
-                key: "loading-text",
-                size: 12,
-                lineHeight: 16,
-                color: "text-weak",
-                grow: 1,
-                shrink: true,
-                minW: 0,
-            }),
-        ]);
+    function loadingCard() {
+        return ui.col(
+            {
+                key: "panel-loading",
+                w: "full",
+                gap: 8,
+                pad: 16,
+                radius: 10,
+                fill: "surface-1",
+                border: "border-weak",
+                borderWidth: 1,
+                align: "center",
+                justify: "center",
+            },
+            [
+                ui.loader({ key: "loader", size: 16 }),
+                ui.text(I18n.T("loading"), {
+                    key: "loading-text",
+                    size: 11,
+                    lineHeight: 15,
+                    color: "text-weak",
+                    textAlign: "center",
+                }),
+            ],
+        );
     }
 
-    function retryRow(view) {
-        return ui.row({ key: "retry-row", w: "full", px: 8, py: 4, justify: "end" }, [
-            ui.button({
-                key: "retry",
-                text: I18n.T("retry"),
-                icon: "refresh",
-                size: "small",
-                variant: "ghost",
-                onPress: view.Handler(() => retryLoad()),
-            }),
-        ]);
-    }
-
-    function emptyCard() {
-        return ui.col({ key: "empty", w: "full", gap: 4, px: 10, py: 10 }, [
-            ui.text(I18n.T("empty.title"), {
-                key: "empty-title",
-                size: 13,
-                weight: "medium",
-                lineHeight: 18,
-                color: "text-base",
-            }),
-            ui.text(I18n.T("empty.hint"), {
-                key: "empty-hint",
-                size: 12,
-                lineHeight: 16,
-                color: "text-weak",
-                wrap: true,
-            }),
-        ]);
+    function emptyCard(view) {
+        return ui.col(
+            {
+                key: "empty",
+                w: "full",
+                gap: 8,
+                pad: 16,
+                radius: 10,
+                fill: "surface-1",
+                border: "border-weak",
+                borderWidth: 1,
+                align: "center",
+            },
+            [
+                iconTile("folder-add-left", {
+                    key: "empty-icon",
+                    size: 38,
+                    radius: 11,
+                    iconSize: 19,
+                    gradient: ["accent-subtle", "surface-2"],
+                    color: "text-interactive",
+                    border: "border-weak",
+                }),
+                ui.text(I18n.T("empty.title"), {
+                    key: "empty-title",
+                    size: 13,
+                    weight: "semibold",
+                    lineHeight: 17,
+                    color: "text-strong",
+                    textAlign: "center",
+                }),
+                ui.text(I18n.T("empty.hint"), {
+                    key: "empty-hint",
+                    size: 11,
+                    lineHeight: 15,
+                    color: "text-weak",
+                    wrap: true,
+                    textAlign: "center",
+                    maxW: 240,
+                }),
+                ui.button({
+                    key: "empty-new-project",
+                    text: I18n.T("newProject"),
+                    icon: "plus",
+                    size: "small",
+                    variant: "primary",
+                    disabled: state.pending !== null,
+                    onPress: view.Handler(() => startCreate()),
+                }),
+            ],
+        );
     }
 
     function newProjectForm(view) {
         const saving = state.pending === "create";
-        return ui.col({ key: "new-project-form", w: "full", gap: 6, px: 8, py: 8, radius: 6, fill: "surface-1" }, [
-            ui.field({
-                key: "new-project-field",
-                editor: editor,
-                label: I18n.T("projectNameLabel"),
-                placeholder: I18n.T("projectNamePlaceholder"),
-                size: "small",
+        return ui.col(
+            {
+                key: "new-project-form",
                 w: "full",
-                disabled: saving,
-                onSubmit: view.Handler((event) => createProject(fieldText(event))),
-            }),
-            ui.row({ key: "new-project-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
-                ui.button({
-                    key: "new-project-cancel",
-                    text: I18n.T("cancel"),
+                gap: 7,
+                pad: 10,
+                radius: 10,
+                fill: "surface-1",
+                gradient: ["accent-subtle", "surface-1"],
+                angle: 135,
+                border: "border-weak",
+                borderWidth: 1,
+            },
+            [
+                ui.row({ key: "new-project-head", w: "full", gap: 6, align: "center" }, [
+                    ui.icon("plus", {
+                        key: "new-project-icon",
+                        size: 13,
+                        color: "text-interactive",
+                        shrink: false,
+                    }),
+                    ui.text(I18n.T("newProject"), {
+                        key: "new-project-title",
+                        size: 12,
+                        weight: "semibold",
+                        lineHeight: 16,
+                        color: "text-strong",
+                        grow: 1,
+                        truncate: true,
+                    }),
+                ]),
+                ui.field({
+                    key: "new-project-field",
+                    editor: editor,
+                    placeholder: I18n.T("projectNamePlaceholder"),
                     size: "small",
-                    variant: "ghost",
+                    w: "full",
                     disabled: saving,
-                    onPress: view.Handler(() => cancelEdit()),
+                    onSubmit: view.Handler((event) => createProject(fieldText(event))),
                 }),
-                ui.button({
-                    key: "new-project-create",
-                    text: I18n.T("create"),
-                    size: "small",
-                    variant: "primary",
-                    loading: saving,
-                    onPress: view.Handler(() => createProject(editor.Text())),
-                }),
-            ]),
-        ]);
+                ui.row({ key: "new-project-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
+                    ui.button({
+                        key: "new-project-cancel",
+                        text: I18n.T("cancel"),
+                        size: "small",
+                        variant: "ghost",
+                        disabled: saving,
+                        onPress: view.Handler(() => cancelEdit()),
+                    }),
+                    ui.button({
+                        key: "new-project-create",
+                        text: I18n.T("create"),
+                        size: "small",
+                        variant: "primary",
+                        loading: saving,
+                        onPress: view.Handler(() => createProject(editor.Text())),
+                    }),
+                ]),
+            ],
+        );
     }
 
     function projectHeaderRow(view, project) {
         const busy = state.pending !== null;
         const isCurrent = project.id === state.currentProjectID;
-        const children = [
-            ui.text(project.name, {
-                key: "project-name",
-                help: project.name,
-                size: 13,
-                weight: "medium",
-                lineHeight: 18,
-                color: "text-chrome",
-                truncate: true,
-                grow: 1,
-                shrink: true,
-                minW: 0,
-                dir: "auto",
-            }),
-        ];
-        if (isCurrent) {
-            children.push(
-                ui.row({ key: "current-badge", px: 6, py: 1, radius: 999, fill: "surface-2", align: "center", shrink: false }, [
-                    ui.text(I18n.T("currentBadge"), {
-                        key: "current-badge-text",
-                        size: 11,
-                        lineHeight: 16,
-                        color: "text-weak",
-                        weight: "medium",
+        const directories = Array.isArray(project.directories) ? project.directories : [];
+        return ui.row({ key: "project-header", w: "full", gap: 6, align: "center", minW: 0 }, [
+            avatarTile(project, "project-avatar"),
+            ui.col({ key: "project-heading", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+                ui.row({ key: "project-title-row", w: "full", gap: 6, align: "center", minW: 0 }, [
+                    ui.text(project.name, {
+                        key: "project-name",
+                        help: project.name,
+                        size: 13,
+                        weight: "semibold",
+                        lineHeight: 17,
+                        color: "text-strong",
+                        truncate: true,
+                        grow: 1,
+                        shrink: true,
+                        minW: 0,
+                        dir: "auto",
                     }),
+                    isCurrent
+                        ? ui.badge({
+                              key: "current-badge",
+                              text: I18n.T("currentBadge"),
+                              variant: "accent",
+                          })
+                        : null,
                 ]),
-            );
-        }
-        children.push(
+                ui.text(I18n.T("directoryCount", { count: directories.length }), {
+                    key: "project-count",
+                    size: 11,
+                    lineHeight: 14,
+                    color: "text-weaker",
+                    truncate: true,
+                }),
+            ]),
             ui.iconButton({
                 key: "rename-project",
                 icon: "pencil-line",
@@ -753,8 +1107,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 disabled: busy,
                 onPress: view.Handler(() => askDelete(project.id)),
             }),
-        );
-        return ui.row({ key: "project-header", w: "full", gap: 4, align: "center", minW: 0 }, children);
+        ]);
     }
 
     function renameForm(view, project) {
@@ -763,7 +1116,6 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.field({
                 key: "rename-field",
                 editor: editor,
-                label: I18n.T("projectNameLabel"),
                 placeholder: I18n.T("projectNamePlaceholder"),
                 size: "small",
                 w: "full",
@@ -793,51 +1145,79 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function deleteConfirmRow(view, project) {
         const removing = state.pending === "delete" && state.pendingKey === project.id;
-        return ui.col({ key: "delete-confirm:" + project.id, w: "full", gap: 6, px: 8, py: 6, radius: 4 }, [
-            ui.text(I18n.T("confirmDelete.body", { name: project.name }), {
-                key: "delete-confirm-body",
-                size: 12,
-                lineHeight: 16,
-                color: "text-weak",
-                wrap: true,
-            }),
-            ui.row({ key: "delete-confirm-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
-                ui.button({
-                    key: "delete-cancel",
-                    text: I18n.T("cancel"),
-                    size: "small",
-                    variant: "ghost",
-                    disabled: removing,
-                    onPress: view.Handler(() => cancelConfirm()),
-                }),
-                ui.button({
-                    key: "confirm-delete",
-                    text: I18n.T("confirm.delete"),
-                    size: "small",
-                    variant: "danger",
-                    loading: removing,
-                    onPress: view.Handler(() => deleteProject(project.id)),
-                }),
-            ]),
-        ]);
+        return ui.col(
+            { key: "delete-confirm:" + project.id, w: "full", gap: 7, pad: 9, radius: 8, fill: "status-danger-bg" },
+            [
+                ui.row({ key: "delete-confirm-row", w: "full", gap: 6, align: "start" }, [
+                    ui.icon("circle-exclamation", {
+                        key: "delete-confirm-icon",
+                        size: 13,
+                        color: "status-danger-strong",
+                        mt: 1,
+                        shrink: false,
+                    }),
+                    ui.text(I18n.T("confirmDelete.body", { name: project.name }), {
+                        key: "delete-confirm-body",
+                        size: 11,
+                        lineHeight: 15,
+                        color: "status-danger-strong",
+                        wrap: true,
+                        grow: 1,
+                        shrink: true,
+                        minW: 0,
+                    }),
+                ]),
+                ui.row({ key: "delete-confirm-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
+                    ui.button({
+                        key: "delete-cancel",
+                        text: I18n.T("cancel"),
+                        size: "small",
+                        variant: "ghost",
+                        disabled: removing,
+                        onPress: view.Handler(() => cancelConfirm()),
+                    }),
+                    ui.button({
+                        key: "confirm-delete",
+                        text: I18n.T("confirm.delete"),
+                        size: "small",
+                        variant: "danger",
+                        loading: removing,
+                        onPress: view.Handler(() => deleteProject(project.id)),
+                    }),
+                ]),
+            ],
+        );
     }
 
     function directoryEmpty() {
-        return ui.col({ key: "directory-empty", w: "full", gap: 2, px: 4, py: 2 }, [
-            ui.text(I18n.T("directoryEmpty"), {
-                key: "directory-empty-title",
-                size: 12,
-                lineHeight: 16,
-                color: "text-weak",
-            }),
-            ui.text(I18n.T("directoryEmpty.hint"), {
-                key: "directory-empty-hint",
-                size: 12,
-                lineHeight: 16,
-                color: "text-faint",
-                wrap: true,
-            }),
-        ]);
+        return ui.col(
+            {
+                key: "directory-empty",
+                w: "full",
+                gap: 2,
+                px: 8,
+                py: 7,
+                radius: 8,
+                fill: "bg-base",
+                border: "border-weak",
+                borderWidth: 1,
+            },
+            [
+                ui.text(I18n.T("directoryEmpty"), {
+                    key: "directory-empty-title",
+                    size: 11,
+                    lineHeight: 15,
+                    color: "text-weak",
+                }),
+                ui.text(I18n.T("directoryEmpty.hint"), {
+                    key: "directory-empty-hint",
+                    size: 11,
+                    lineHeight: 15,
+                    color: "text-weaker",
+                    wrap: true,
+                }),
+            ],
+        );
     }
 
     function directoryRow(view, project, entry, index) {
@@ -849,37 +1229,53 @@ module.exports = plugin.defineWindow((ctx) => {
             state.editing.path === entry.path
         ) {
             const saving = state.pending === "note" && state.pendingKey === noteKey;
-            return ui.col({ key: "dir:" + index, w: "full", gap: 6, px: 4, py: 4, radius: 4 }, [
-                pathText(entry.path, "note-path"),
-                ui.field({
-                    key: "note-field",
-                    editor: editor,
-                    label: I18n.T("descriptionLabel"),
-                    placeholder: I18n.T("descriptionPlaceholder"),
-                    size: "small",
+            return ui.col(
+                {
+                    key: "dir:" + index,
                     w: "full",
-                    disabled: saving,
-                    onSubmit: view.Handler((event) => saveNote(project.id, entry.path, fieldText(event))),
-                }),
-                ui.row({ key: "note-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
-                    ui.button({
-                        key: "note-cancel",
-                        text: I18n.T("cancel"),
+                    gap: 6,
+                    px: 8,
+                    py: 7,
+                    radius: 8,
+                    fill: "surface-2",
+                    border: "border-base",
+                    borderWidth: 1,
+                },
+                [
+                    ui.row({ key: "note-head", w: "full", gap: 6, align: "center", minW: 0 }, [
+                        iconTile("folder", { key: "note-icon", size: 20, radius: 6, iconSize: 12, fill: "surface-3" }),
+                        pathText(entry.path, "note-path"),
+                    ]),
+                    ui.field({
+                        key: "note-field",
+                        editor: editor,
+                        label: I18n.T("descriptionLabel"),
+                        placeholder: I18n.T("descriptionPlaceholder"),
                         size: "small",
-                        variant: "ghost",
+                        w: "full",
                         disabled: saving,
-                        onPress: view.Handler(() => cancelEdit()),
+                        onSubmit: view.Handler((event) => saveNote(project.id, entry.path, fieldText(event))),
                     }),
-                    ui.button({
-                        key: "note-save",
-                        text: I18n.T("save"),
-                        size: "small",
-                        variant: "primary",
-                        loading: saving,
-                        onPress: view.Handler(() => saveNote(project.id, entry.path, editor.Text())),
-                    }),
-                ]),
-            ]);
+                    ui.row({ key: "note-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
+                        ui.button({
+                            key: "note-cancel",
+                            text: I18n.T("cancel"),
+                            size: "small",
+                            variant: "ghost",
+                            disabled: saving,
+                            onPress: view.Handler(() => cancelEdit()),
+                        }),
+                        ui.button({
+                            key: "note-save",
+                            text: I18n.T("save"),
+                            size: "small",
+                            variant: "primary",
+                            loading: saving,
+                            onPress: view.Handler(() => saveNote(project.id, entry.path, editor.Text())),
+                        }),
+                    ]),
+                ],
+            );
         }
         if (
             state.confirming != null &&
@@ -888,71 +1284,104 @@ module.exports = plugin.defineWindow((ctx) => {
             state.confirming.path === entry.path
         ) {
             const removing = state.pending === "remove" && state.pendingKey === noteKey;
-            return ui.col({ key: "dir:" + index, w: "full", gap: 6, px: 4, py: 4, radius: 4 }, [
-                pathText(entry.path, "remove-path"),
-                ui.text(I18n.T("confirmRemove.body"), {
-                    key: "remove-confirm-body",
-                    size: 12,
-                    lineHeight: 16,
-                    color: "text-weak",
-                    wrap: true,
-                }),
-                ui.row({ key: "remove-confirm-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
-                    ui.button({
-                        key: "remove-cancel",
-                        text: I18n.T("cancel"),
-                        size: "small",
-                        variant: "ghost",
-                        disabled: removing,
-                        onPress: view.Handler(() => cancelConfirm()),
+            return ui.col(
+                {
+                    key: "dir:" + index,
+                    w: "full",
+                    gap: 6,
+                    px: 8,
+                    py: 7,
+                    radius: 8,
+                    fill: "status-danger-bg",
+                    border: "border-weak",
+                    borderWidth: 1,
+                },
+                [
+                    ui.row({ key: "remove-head", w: "full", gap: 6, align: "center", minW: 0 }, [
+                        iconTile("folder", { key: "remove-icon", size: 20, radius: 6, iconSize: 12, fill: "surface-2" }),
+                        pathText(entry.path, "remove-path"),
+                    ]),
+                    ui.text(I18n.T("confirmRemove.body"), {
+                        key: "remove-confirm-body",
+                        size: 11,
+                        lineHeight: 15,
+                        color: "status-danger-strong",
+                        wrap: true,
                     }),
-                    ui.button({
-                        key: "confirm-remove",
-                        text: I18n.T("confirm.remove"),
-                        size: "small",
-                        variant: "danger",
-                        loading: removing,
-                        onPress: view.Handler(() => removeDirectory(project.id, entry.path)),
-                    }),
-                ]),
-            ]);
+                    ui.row({ key: "remove-confirm-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
+                        ui.button({
+                            key: "remove-cancel",
+                            text: I18n.T("cancel"),
+                            size: "small",
+                            variant: "ghost",
+                            disabled: removing,
+                            onPress: view.Handler(() => cancelConfirm()),
+                        }),
+                        ui.button({
+                            key: "confirm-remove",
+                            text: I18n.T("confirm.remove"),
+                            size: "small",
+                            variant: "danger",
+                            loading: removing,
+                            onPress: view.Handler(() => removeDirectory(project.id, entry.path)),
+                        }),
+                    ]),
+                ],
+            );
         }
         const busy = state.pending !== null;
-        return ui.row({ key: "dir:" + index, w: "full", gap: 4, align: "center", px: 8, py: 6, radius: 4 }, [
-            ui.col({ key: "dir-text", grow: 1, shrink: true, minW: 0, gap: 2 }, [
-                pathText(entry.path, "path"),
-                ui.text(entry.description ? entry.description : I18n.T("noDescription"), {
-                    key: "description",
-                    ...(entry.description ? { help: entry.description } : {}),
-                    size: 12,
-                    lineHeight: 16,
-                    color: entry.description ? "text-weak" : "text-faint",
-                    truncate: true,
-                    dir: "auto",
-                    selectable: !!entry.description,
+        return ui.row(
+            {
+                key: "dir:" + index,
+                w: "full",
+                gap: 6,
+                align: "center",
+                px: 8,
+                py: 5,
+                radius: 8,
+                fill: "surface-2",
+                border: "border-weak",
+                borderWidth: 1,
+                hover: "surface-hover",
+                hoverTransition: "instant",
+            },
+            [
+                iconTile("folder", { key: "dir-icon", size: 20, radius: 6, iconSize: 12, fill: "surface-3" }),
+                ui.col({ key: "dir-text", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+                    pathText(entry.path, "path"),
+                    ui.text(entry.description ? entry.description : I18n.T("noDescription"), {
+                        key: "description",
+                        ...(entry.description ? { help: entry.description } : {}),
+                        size: 11,
+                        lineHeight: 14,
+                        color: entry.description ? "text-weak" : "text-weaker",
+                        truncate: true,
+                        dir: "auto",
+                        selectable: !!entry.description,
+                    }),
+                ]),
+                ui.iconButton({
+                    key: "edit-note",
+                    icon: "pencil-line",
+                    size: "small",
+                    variant: "ghost-muted",
+                    label: I18n.T("editDescription"),
+                    help: I18n.T("editDescription"),
+                    disabled: busy,
+                    onPress: view.Handler(() => startEditNote(project.id, entry.path)),
                 }),
-            ]),
-            ui.iconButton({
-                key: "edit-note",
-                icon: "pencil-line",
-                size: "small",
-                variant: "ghost-muted",
-                label: I18n.T("editDescription"),
-                help: I18n.T("editDescription"),
-                disabled: busy,
-                onPress: view.Handler(() => startEditNote(project.id, entry.path)),
-            }),
-            ui.iconButton({
-                key: "remove-directory",
-                icon: "outline-trash",
-                size: "small",
-                variant: "ghost-muted",
-                label: I18n.T("removeDirectory"),
-                help: I18n.T("removeDirectory"),
-                disabled: busy,
-                onPress: view.Handler(() => askRemoveDirectory(project.id, entry.path)),
-            }),
-        ]);
+                ui.iconButton({
+                    key: "remove-directory",
+                    icon: "outline-trash",
+                    size: "small",
+                    variant: "ghost-muted",
+                    label: I18n.T("removeDirectory"),
+                    help: I18n.T("removeDirectory"),
+                    disabled: busy,
+                    onPress: view.Handler(() => askRemoveDirectory(project.id, entry.path)),
+                }),
+            ],
+        );
     }
 
     function addDirectoryRow(view, project) {
@@ -964,13 +1393,14 @@ module.exports = plugin.defineWindow((ctx) => {
                 role: "button",
                 label: I18n.T("addDirectory"),
                 w: "full",
-                minH: 32,
-                pl: 10,
-                pr: 8,
-                py: 4,
-                gap: 8,
+                minH: 28,
+                px: 8,
+                py: 5,
+                gap: 6,
                 align: "center",
-                radius: 4,
+                radius: 8,
+                border: "border-weak",
+                borderWidth: 1,
                 hover: "surface-hover",
                 hoverTransition: "instant",
                 disabled: busy,
@@ -979,14 +1409,20 @@ module.exports = plugin.defineWindow((ctx) => {
             },
             [
                 adding
-                    ? ui.loader({ key: "add-loader", size: 14 })
-                    : ui.icon("folder-add-left", { key: "add-icon", size: 16, color: "icon-weak" }),
+                    ? ui.loader({ key: "add-loader", size: 13 })
+                    : iconTile("folder-add-left", {
+                          key: "add-icon-tile",
+                          size: 20,
+                          radius: 6,
+                          iconSize: 12,
+                          fill: "surface-2",
+                      }),
                 ui.text(I18n.T("addDirectory"), {
                     key: "add-text",
-                    size: 13,
+                    size: 12,
                     weight: "regular",
                     lineHeight: 16,
-                    color: "text-chrome",
+                    color: "text-weak",
                     truncate: true,
                     grow: 1,
                     shrink: true,
@@ -997,13 +1433,22 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function projectCard(view, project) {
+        const isCurrent = project.id === state.currentProjectID;
         const children = [];
-        if (state.editing != null && state.editing.kind === "rename" && state.editing.projectID === project.id) {
+        if (
+            state.editing != null &&
+            state.editing.kind === "rename" &&
+            state.editing.projectID === project.id
+        ) {
             children.push(renameForm(view, project));
         } else {
             children.push(projectHeaderRow(view, project));
         }
-        if (state.confirming != null && state.confirming.kind === "delete" && state.confirming.projectID === project.id) {
+        if (
+            state.confirming != null &&
+            state.confirming.kind === "delete" &&
+            state.confirming.projectID === project.id
+        ) {
             children.push(deleteConfirmRow(view, project));
         }
         const directories = Array.isArray(project.directories) ? project.directories : [];
@@ -1014,35 +1459,36 @@ module.exports = plugin.defineWindow((ctx) => {
             for (let index = 0; index < directories.length; index += 1) {
                 rows.push(directoryRow(view, project, directories[index], index));
             }
-            children.push(ui.col({ key: "project-dirs", w: "full", gap: 2 }, rows));
+            children.push(ui.col({ key: "project-dirs", w: "full", gap: 4 }, rows));
         }
         children.push(addDirectoryRow(view, project));
         return ui.col(
             {
                 key: "project:" + project.id,
                 w: "full",
-                gap: 4,
-                px: 8,
-                py: 8,
-                radius: 6,
+                gap: 6,
+                pad: 10,
+                radius: 10,
                 fill: "surface-1",
+                border: isCurrent ? "border-strong" : "border-weak",
+                borderWidth: 1,
+                ...(isCurrent ? { shadow: "raised" } : {}),
             },
             children,
         );
     }
 
     function buildPanel(view, props) {
-        const children = [header(view)];
-        if (state.loaded) children.push(statusBlock());
-        if (state.loadError) children.push(errorBanner("load-error", state.loadError));
-        if (state.actionError) children.push(errorBanner("action-error", state.actionError));
+        const content = [];
+        if (state.loaded) content.push(statusBlock());
+        if (state.loadError) {
+            if (!state.loaded) content.push(loadErrorCard(view, state.loadError));
+            else content.push(errorBanner("load-error", state.loadError));
+        }
+        if (state.actionError) content.push(errorBanner("action-error", state.actionError));
 
         if (!state.loaded) {
-            if (state.loading) {
-                children.push(loadingRow());
-            } else if (state.loadError) {
-                children.push(retryRow(view));
-            }
+            if (state.loading) content.push(loadingCard());
         } else {
             const cards = [];
             if (state.editing != null && state.editing.kind === "create") {
@@ -1050,26 +1496,12 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             if (state.projects.length === 0) {
                 if (state.editing == null || state.editing.kind !== "create") {
-                    cards.push(emptyCard());
+                    cards.push(emptyCard(view));
                 }
             } else {
                 for (const project of state.projects) cards.push(projectCard(view, project));
             }
-            children.push(
-                ui.col(
-                    {
-                        key: "project-list",
-                        w: "full",
-                        gap: 8,
-                        px: 10,
-                        py: 8,
-                        grow: 1,
-                        minH: 0,
-                        scrollY: true,
-                    },
-                    cards,
-                ),
-            );
+            content.push(ui.col({ key: "project-cards", w: "full", gap: 8 }, cards));
         }
 
         return ui.frame(
@@ -1082,10 +1514,24 @@ module.exports = plugin.defineWindow((ctx) => {
                 gap: 0,
                 minH: 0,
             },
-            children,
+            [
+                header(view),
+                ui.col(
+                    {
+                        key: "project-list",
+                        w: "full",
+                        grow: 1,
+                        minH: 0,
+                        gap: 8,
+                        px: 10,
+                        py: 10,
+                        scrollY: true,
+                    },
+                    content,
+                ),
+            ],
         );
     }
-
     ctx.AddPanel({
         id: PANEL_ID,
         title: I18n.T("panel.title"),

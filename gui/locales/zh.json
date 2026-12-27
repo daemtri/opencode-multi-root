@@ -1,6 +1,6 @@
 {
   "panel.title": "项目目录",
-  "panel.description": "按项目把带备注的附加目录自动注入属于该项目的会话。",
+  "panel.description": "按项目自动注入附加目录",
   "command.open": "项目目录: 打开面板",
   "command.description": "打开或切换右侧的项目目录面板",
   "refresh": "刷新",
@@ -13,9 +13,13 @@
   "confirmDelete.body": "删除项目“{{name}}”？只删除项目配置，不会删除磁盘文件。",
   "confirm.delete": "删除",
   "currentBadge": "当前",
+  "session.current": "当前会话",
   "session.using": "当前会话自动使用项目：{{name}}",
+  "session.injectedBadge": "自动注入",
+  "session.noMatchBadge": "未命中",
   "session.unmatched.title": "当前会话未归属任何项目",
-  "session.unmatched.hint": "当前会话目录：{{directory}}。将该目录或其上级目录加入某个项目后，会话会自动命中。",
+  "session.unmatched.hint": "将该目录或其上级目录加入下方任一项目，会话会自动命中。",
+  "directoryCount": "{{count}} 个目录",
   "loading": "正在加载项目…",
   "retry": "重试",
   "empty.title": "还没有项目",
@@ -42,5 +46,6 @@
   "error.duplicateName": "项目名称已存在。",
   "error.directoryInUse": "该目录已属于其他项目。",
   "error.projectNotFound": "项目不存在，可能已被删除。",
-  "error.notFound": "目录不存在或已被移除。"
+  "error.notFound": "目录不存在或已被移除。",
+  "error.loadTitle": "加载失败"
 }

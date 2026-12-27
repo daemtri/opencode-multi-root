@@ -123,6 +123,7 @@ function createUi() {
     loader: (props?: Record<string, any>) => node("loader", props),
     button: (props?: Record<string, any>) => node("button", props),
     iconButton: (props?: Record<string, any>) => node("iconButton", props),
+    badge: (props?: Record<string, any>) => node("badge", props),
     field: (props?: Record<string, any>) => node("field", props),
   }
 }
@@ -472,9 +473,13 @@ const REQUIRED_LOCALE_KEYS = [
   "confirmDelete.body",
   "confirm.delete",
   "currentBadge",
+  "session.current",
   "session.using",
+  "session.injectedBadge",
+  "session.noMatchBadge",
   "session.unmatched.title",
   "session.unmatched.hint",
+  "directoryCount",
   "loading",
   "retry",
   "empty.title",
@@ -502,6 +507,7 @@ const REQUIRED_LOCALE_KEYS = [
   "error.directoryInUse",
   "error.projectNotFound",
   "error.notFound",
+  "error.loadTitle",
 ]
 
 describe("GUI manifest, exports and locales", () => {
@@ -613,7 +619,17 @@ describe("GUI panel state and projects", () => {
     expect(text).toContain("Backend")
     expect(text).toContain(repoC)
     expect(text).toContain("无备注")
-    expect(byKey(projectCard(root, "p1"), "current-badge")).not.toBeNull()
+    expect(text).toContain("当前会话")
+    expect(byKey(root, "session-status")).not.toBeNull()
+    const currentBadge = byKey(projectCard(root, "p1"), "current-badge")
+    expect(currentBadge).not.toBeNull()
+    expect(currentBadge!.type).toBe("badge")
+    expect(currentBadge!.props.text).toBe("当前")
+    expect(currentBadge!.props.variant).toBe("accent")
+    expect(byKey(projectCard(root, "p1"), "project-avatar")).not.toBeNull()
+    expect(byKey(projectCard(root, "p2"), "project-avatar")).not.toBeNull()
+    expect(allText(projectCard(root, "p1"))).toContain("2 个目录")
+    expect(allText(projectCard(root, "p2"))).toContain("0 个目录")
     expect(byKey(projectCard(root, "p2"), "current-badge")).toBeNull()
 
     expect(byKey(root, "refresh")).not.toBeNull()
@@ -644,6 +660,13 @@ describe("GUI panel state and projects", () => {
     expect(byKey(root, "new-project")).not.toBeNull()
     expect(byKey(root, "add-directory")).toBeNull()
     expect(findNodes(root, (node) => node.props.key === "project-list")).toHaveLength(1)
+    expect(byKey(root, "session-directory")).not.toBeNull()
+    const emptyCreate = byKey(root, "empty-new-project")
+    expect(emptyCreate).not.toBeNull()
+    expect(emptyCreate!.props.text).toBe("新建项目")
+    emptyCreate!.props.onPress()
+    await fixture.flush()
+    expect(byKey(fixture.renderPanel(), "new-project-form")).not.toBeNull()
   })
 
   test("creates a project and handles duplicate and invalid name errors", async () => {
