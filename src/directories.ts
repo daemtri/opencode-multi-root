@@ -124,10 +124,8 @@ export function makeDirectoryEntry(
   }
 }
 
-/** Read and validate additional directories from session metadata. Never throws on malformed data. */
-export function readAdditionalDirectories(metadata: unknown): AdditionalDirectory[] {
-  if (!isRecord(metadata)) return []
-  const raw = metadata[METADATA_KEY]
+/** Read, validate and deduplicate a list of directory entries. Never throws on malformed data. */
+export function readDirectoryList(raw: unknown): AdditionalDirectory[] {
   if (!Array.isArray(raw)) return []
   const result: AdditionalDirectory[] = []
   const seen = new Set<string>()
@@ -149,6 +147,12 @@ export function readAdditionalDirectories(metadata: unknown): AdditionalDirector
     result.push(entry)
   }
   return result
+}
+
+/** Read and validate additional directories from session metadata. Never throws on malformed data. */
+export function readAdditionalDirectories(metadata: unknown): AdditionalDirectory[] {
+  if (!isRecord(metadata)) return []
+  return readDirectoryList(metadata[METADATA_KEY])
 }
 
 /** All known spellings of a directory, as comparison keys. */
